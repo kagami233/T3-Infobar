@@ -9,6 +9,9 @@ export const IMPORT_CODEX = /^(?:import(?::|%3A)codex(?:_[0-9a-f-]+)?(?::|%3A))(
 
 const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_HEADER_BYTES = 1024 * 1024;
+const MAX_COMPACTED_CHARS = 16 * MAX_HEADER_BYTES;
+// Rollout envelopes place the type before the potentially large payload.
+const COMPACTED_HEADER = /^\s*\{[^{}]*?"type"\s*:\s*"compacted"\s*,/;
 const TELEMETRY = new Set([
   "session_meta",
   "turn_context",
@@ -64,7 +67,7 @@ export function validateThreadId(value) {
 
 async function telemetryText(file, size, threadId) {
   const lines = [];
-  let pending = "", dropping = false, retained = 0;
+  let pending = "", dropping = false, limit = MAX_HEADER_BYTES, retained = 0;
   let firstRecord = true, childStart = null;
   function accept(line) {
     if (!line.trim()) return;
@@ -91,21 +94,30 @@ async function telemetryText(file, size, threadId) {
     if (retained > MAX_BYTES) throw new Error("统计事件本身超过 64 MiB，暂无法完整处理。");
     lines.push(text);
   }
+  function append(part) {
+    if (dropping) return;
+    pending += part;
+    if (limit === MAX_HEADER_BYTES && COMPACTED_HEADER.test(pending.slice(0, 1024))) {
+      limit = MAX_COMPACTED_CHARS;
+    }
+    if (pending.length > limit) {
+      pending = "";
+      dropping = true;
+    }
+  }
   if (!size) return "";
   for await (const chunk of createReadStream(file, { encoding: "utf8", highWaterMark: 65536, end: size - 1 })) {
     let start = 0, end;
     while ((end = chunk.indexOf("\n", start)) !== -1) {
-      const part = chunk.slice(start, end);
-      if (!dropping && pending.length + part.length <= MAX_HEADER_BYTES) accept(pending + part);
+      append(chunk.slice(start, end));
+      if (!dropping) accept(pending);
       else lines.push(JSON.stringify({ type: "hud_oversized_record", payload: {} }));
-      pending = ""; dropping = false; start = end + 1;
+      pending = ""; dropping = false; limit = MAX_HEADER_BYTES; start = end + 1;
     }
-    if (!dropping) {
-      pending += chunk.slice(start);
-      if (pending.length > MAX_HEADER_BYTES) { pending = ""; dropping = true; }
-    }
+    append(chunk.slice(start));
   }
-  if (pending) accept(pending);
+  if (dropping) lines.push(JSON.stringify({ type: "hud_oversized_record", payload: {} }));
+  else if (pending) accept(pending);
   return lines.join("\n");
 }
 
@@ -142,6 +154,10 @@ export class RolloutReader {
   }
 
   async locate(threadId) {
+    return (await this.locateSegments(threadId))[0].file;
+  }
+
+  async locateSegments(threadId) {
     threadId = validateThreadId(threadId);
     const now = Date.now();
     let indexed = this.paths.get(threadId);
@@ -169,18 +185,26 @@ export class RolloutReader {
     if (matches.length > 1 && matches[0].stat.mtimeMs === matches[1].stat.mtimeMs) {
       throw new Error("同一聊天的多个记录片段更新时间相同，暂时无法确定当前片段。");
     }
-    return matches[0].file;
+    return matches;
   }
 
   async snapshot(threadId, options = {}) {
     threadId = validateThreadId(threadId);
-    const file = await this.locate(threadId);
-    const stat = await fs.stat(file);
-    const key = `${file}:${stat.mtimeMs}:${stat.size}`;
+    const segments = await this.locateSegments(threadId);
+    const [{ file, stat }, ...previous] = segments;
+    const key = JSON.stringify(segments.map(segment => [segment.file, segment.stat.mtimeMs, segment.stat.size]));
     let cache = this.cache.get(threadId);
     if (!cache || cache.key !== key) {
       const text = await telemetryText(file, stat.size, threadId);
-      cache = { key, text };
+      const previousCompactions = [];
+      let previousComplete = true;
+      for (const segment of previous.reverse()) {
+        const history = await telemetryText(segment.file, segment.stat.size, threadId);
+        const snapshot = parseRollout(history, { threadId, historyComplete: true,
+          onCompactions: events => { for (const event of events) previousCompactions.push(event); } });
+        previousComplete &&= snapshot.compactionHistoryComplete;
+      }
+      cache = { key, text, previousCompactions, previousComplete };
       this.cache.delete(threadId);
       this.cache.set(threadId, cache);
       let bytes = [...this.cache.values()].reduce((sum, item) => sum + Buffer.byteLength(item.text), 0);
@@ -190,6 +214,7 @@ export class RolloutReader {
         this.cache.delete(oldest);
       }
     }
-    return parseRollout(cache.text, { ...options, threadId, historyComplete: false });
+    return parseRollout(cache.text, { ...options, threadId,
+      historyComplete: cache.previousComplete, previousCompactions: cache.previousCompactions });
   }
 }

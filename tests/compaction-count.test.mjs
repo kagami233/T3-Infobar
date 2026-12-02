@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { GeminiTranscriptReader, parseGeminiTranscript } from "../src/gemini-reader.mjs";
+import { RolloutReader } from "../src/reader.mjs";
+import { geminiTelemetry } from "../src/remote-agent.mjs";
+import { formatMetricsForTheme } from "../src/theme.mjs";
+
+const id = "17ea6293-b962-4ca3-b7ef-e3d3a10d9061";
+const at = "2026-12-02T00:00:00Z";
+const jsonl = rows => rows.map(row => JSON.stringify(row)).join("\n") + "\n";
+
+async function folder(t) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "t3-compaction-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+test("reads an oversized Codex completion and deduplicates it across rollout segments", async t => {
+  const home = await folder(t);
+  const dir = path.join(home, "sessions/2026/12/02");
+  await fs.mkdir(dir, { recursive: true });
+  const first = path.join(dir, `rollout-base-${id}.jsonl`);
+  const second = path.join(dir, `rollout-resume-${id}_${id}.jsonl`);
+  const meta = { type: "session_meta", timestamp: at, payload: { id } };
+  const completion = (compactionId, payload = {}) => ({ timestamp: at, ordinal: 4,
+    type: "compacted", payload: { compaction_id: compactionId, window_number: 1, ...payload } });
+  await fs.writeFile(first, jsonl([
+    meta,
+    completion("old", { replacement_history: [{ text: "x".repeat(1024 * 1024) }] }),
+    completion("replayed"),
+  ]));
+  await fs.writeFile(second, jsonl([
+    meta,
+    completion("replayed"),
+    { type: "token_usage_record", timestamp: at, payload: { usage: { total_tokens: 200 } } },
+  ]));
+  await fs.utimes(first, 1000, 1000);
+  const snapshot = await new RolloutReader({ codexHome: home }).snapshot(id);
+  assert.equal(snapshot.compactionCount, 2);
+  assert.equal(snapshot.contextUsedTokens, 200);
+  assert.equal(formatMetricsForTheme(snapshot).compact, "2次");
+});
+
+test("uses completed Gemini checkpoints and refreshes when only the full log changes", async t => {
+  const root = await folder(t);
+  const dir = path.join(root, `account/antigravity-acp/brain/${id}/.system_generated/logs`);
+  await fs.mkdir(dir, { recursive: true });
+  const brief = path.join(dir, "transcript.jsonl");
+  const full = path.join(dir, "transcript_full.jsonl");
+  await fs.writeFile(brief, jsonl([
+    { type: "USER_INPUT", content: "/compact", created_at: at },
+    { type: "SUMMARY", content: "Ordinary summary", created_at: at },
+    { type: "PLANNER_RESPONSE", input_tokens: 50000, cache_read_tokens: 70000, output_tokens: 10 },
+    { type: "PLANNER_RESPONSE", input_tokens: 10000, cache_read_tokens: 20000, output_tokens: 10 },
+    { type: "CONTEXT_COMPACTION", status: "STARTED", step_index: 4, created_at: at },
+  ]));
+  const reader = new GeminiTranscriptReader({ providersRoot: root });
+  assert.equal((await reader.snapshot(id)).compactionCount, null);
+  const step = { type: "CHECKPOINT", source: "SYSTEM", status: "DONE", step_index: 1,
+    created_at: at, content: "# Resuming from a compaction\n\nPrivate summary" };
+  await fs.writeFile(full, jsonl([
+    step,
+    { ...step },
+    { ...step, type: "CONTEXT_COMPACTION" },
+    { ...step, step_index: 2, source: "USER" },
+    { ...step, step_index: 3, content: "# Unrelated checkpoint" },
+    { ...step, step_index: 4, status: "FAILED" },
+  ]));
+  const snapshot = await reader.snapshot(id);
+  assert.equal(snapshot.compactionCount, 1);
+  assert.equal(snapshot.contextUsedTokens, 30010);
+  assert.equal(formatMetricsForTheme(snapshot).compact, "≥1次");
+  const projected = (await geminiTelemetry(full, { compactionsOnly: true })).text;
+  assert(!projected.includes("Private summary"));
+  assert.equal(parseGeminiTranscript("", { compactionText: projected }).compactionCount, 1);
+  await fs.appendFile(full, jsonl([{ ...step, step_index: 5 }]));
+  assert.equal((await reader.snapshot(id)).compactionCount, 2);
+});

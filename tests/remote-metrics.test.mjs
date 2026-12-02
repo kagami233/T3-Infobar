@@ -86,7 +86,7 @@ test("Gemini telemetry strips private content and counts only recorded compactio
   await fs.writeFile(file, events.map(e => JSON.stringify(e)).join("\n"));
   const telemetry = await geminiTelemetry(file);
   assert.doesNotMatch(telemetry.text, /PRIVATE|arguments|summary/);
-  const data = parseGeminiTranscript(telemetry.text, { recordedCompactionsOnly: true, strictUsage: true });
+  const data = parseGeminiTranscript(telemetry.text, { strictUsage: true });
   assert.equal(data.averageOutputTps, 40);
   assert.equal(data.lastCacheRatio, 26000 / 35000);
   assert.equal(data.compactionCount, 1);
@@ -155,7 +155,7 @@ test("the remote agent follows the active SQLite binding and writes a telemetry-
   assert.equal(doc.entries[0].averageOutputTps, 50);
   assert.equal(doc.entries[0].lastCacheRatio, 2 / 3);
   assert.equal(doc.entries[0].nativeThreadId, nativeId);
-  assert.equal(doc.entries[0].compactionCount, 0);
+  assert.equal(doc.entries[0].compactionCount, null);
   assert.doesNotMatch(JSON.stringify(doc), /PRIVATE PROMPT|transcript\.jsonl|caches|tool_calls/);
   const quota = { checkedAt: new Date(now).toISOString(), windows: [{ id: "gemini-weekly", kind: "weekly", usedPercent: 50 }] };
   const withQuota = await collectDocument({ ...config, quotaSources: [{ providerInstanceId: "google" }] }, now,
