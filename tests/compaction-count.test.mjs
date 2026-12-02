@@ -35,11 +35,14 @@ test("reads an oversized Codex completion and deduplicates it across rollout seg
   await fs.writeFile(second, jsonl([
     meta,
     completion("replayed"),
+    { timestamp: at, ordinal: 5, type: "response_item",
+      payload: { type: "function_call_output", output: "x".repeat(1024 * 1024) } },
     { type: "token_usage_record", timestamp: at, payload: { usage: { total_tokens: 200 } } },
   ]));
   await fs.utimes(first, 1000, 1000);
   const snapshot = await new RolloutReader({ codexHome: home }).snapshot(id);
   assert.equal(snapshot.compactionCount, 2);
+  assert.equal(snapshot.compactionHistoryComplete, true);
   assert.equal(snapshot.contextUsedTokens, 200);
   assert.equal(formatMetricsForTheme(snapshot).compact, "2次");
 });
@@ -58,7 +61,10 @@ test("uses completed Gemini checkpoints and refreshes when only the full log cha
     { type: "CONTEXT_COMPACTION", status: "STARTED", step_index: 4, created_at: at },
   ]));
   const reader = new GeminiTranscriptReader({ providersRoot: root });
-  assert.equal((await reader.snapshot(id)).compactionCount, null);
+  const noCompletions = await reader.snapshot(id);
+  assert.equal(noCompletions.compactionCount, 0);
+  assert.equal(formatMetricsForTheme(noCompletions).compact, "0次");
+  assert.equal(formatMetricsForTheme(parseGeminiTranscript("")).compact, "—");
   const step = { type: "CHECKPOINT", source: "SYSTEM", status: "DONE", step_index: 1,
     created_at: at, content: "# Resuming from a compaction\n\nPrivate summary" };
   await fs.writeFile(full, jsonl([

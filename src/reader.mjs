@@ -11,7 +11,8 @@ const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_HEADER_BYTES = 1024 * 1024;
 const MAX_COMPACTED_CHARS = 16 * MAX_HEADER_BYTES;
 // Rollout envelopes place the type before the potentially large payload.
-const COMPACTED_HEADER = /^\s*\{[^{}]*?"type"\s*:\s*"compacted"\s*,/;
+const RECORD_HEADER = /^\s*\{[^{}]*?"type"\s*:\s*"([\w./-]+)"\s*,/;
+const EVENT_PAYLOAD = /^\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"([\w./-]+)"\s*[,}]/;
 const TELEMETRY = new Set([
   "session_meta",
   "turn_context",
@@ -97,13 +98,21 @@ async function telemetryText(file, size, threadId) {
   function append(part) {
     if (dropping) return;
     pending += part;
-    if (limit === MAX_HEADER_BYTES && COMPACTED_HEADER.test(pending.slice(0, 1024))) {
+    if (pending.length <= limit) return;
+
+    const prefix = pending.slice(0, 1024);
+    const header = RECORD_HEADER.exec(prefix);
+    const type = header?.[1] === "event_msg" ? EVENT_PAYLOAD.exec(prefix.slice(header[0].length))?.[1] : header?.[1];
+    if (type === "compacted" && limit === MAX_HEADER_BYTES) {
       limit = MAX_COMPACTED_CHARS;
+      return;
     }
-    if (pending.length > limit) {
-      pending = "";
-      dropping = true;
+    // A large tool response cannot contain a top-level completion event.
+    if (!type || TELEMETRY.has(type)) {
+      lines.push(JSON.stringify({ type: "hud_oversized_record", payload: {} }));
     }
+    pending = "";
+    dropping = true;
   }
   if (!size) return "";
   for await (const chunk of createReadStream(file, { encoding: "utf8", highWaterMark: 65536, end: size - 1 })) {
@@ -111,13 +120,11 @@ async function telemetryText(file, size, threadId) {
     while ((end = chunk.indexOf("\n", start)) !== -1) {
       append(chunk.slice(start, end));
       if (!dropping) accept(pending);
-      else lines.push(JSON.stringify({ type: "hud_oversized_record", payload: {} }));
       pending = ""; dropping = false; limit = MAX_HEADER_BYTES; start = end + 1;
     }
     append(chunk.slice(start));
   }
-  if (dropping) lines.push(JSON.stringify({ type: "hud_oversized_record", payload: {} }));
-  else if (pending) accept(pending);
+  if (pending) accept(pending);
   return lines.join("\n");
 }
 

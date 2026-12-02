@@ -492,12 +492,12 @@
     const ratio = values.lastCacheRatio;
     metric("cache", "缓存", numeric(ratio) && ratio <= 1 ? `${(ratio * 100).toFixed(1)}%` : "—",
       "最近一次用量记录的缓存输入 token ÷ 总输入 token。");
-    const partialHistory = (values.compactionHistoryComplete ?? values.historyComplete) === false;
-    const count = values.compactionCount;
-    const compactCount = numeric(count) && (!partialHistory || count > 0)
-      ? `${partialHistory ? "≥" : ""}${Math.round(count)}次` : "—";
+    const compaction = stale ? {} : snapshot ?? {};
+    const partialHistory = (compaction.compactionHistoryComplete ?? compaction.historyComplete) === false;
+    const count = compaction.compactionCount;
+    const compactCount = numeric(count) ? `${partialHistory && count > 0 ? "≥" : ""}${Math.round(count)}次` : "—";
     metric("compact", "压缩次数", compactCount,
-      `按手动和自动压缩的完成记录去重。${partialHistory ? "≥ 表示已确认的最少次数。— 表示暂无法确认次数。" : ""}`);
+      "按手动和自动压缩的完成记录去重。0 次表示可读日志里没有完成记录。≥ 表示已确认的最少次数。— 表示无可用数据。");
     metric("context", "上下文余量", numeric(values.contextRemainingTokens) ? `${tokens(values.contextRemainingTokens)} tok` : "—",
       `最近记录的上下文占用 ${tokens(values.contextUsedTokens)} / ${tokens(values.contextWindowTokens)} tok；上下文上限不等于压缩阈值。`);
     const reference = values.compactReference;

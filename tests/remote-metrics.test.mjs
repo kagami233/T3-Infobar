@@ -155,7 +155,7 @@ test("the remote agent follows the active SQLite binding and writes a telemetry-
   assert.equal(doc.entries[0].averageOutputTps, 50);
   assert.equal(doc.entries[0].lastCacheRatio, 2 / 3);
   assert.equal(doc.entries[0].nativeThreadId, nativeId);
-  assert.equal(doc.entries[0].compactionCount, null);
+  assert.equal(doc.entries[0].compactionCount, 0);
   assert.doesNotMatch(JSON.stringify(doc), /PRIVATE PROMPT|transcript\.jsonl|caches|tool_calls/);
   const quota = { checkedAt: new Date(now).toISOString(), windows: [{ id: "gemini-weekly", kind: "weekly", usedPercent: 50 }] };
   const withQuota = await collectDocument({ ...config, quotaSources: [{ providerInstanceId: "google" }] }, now,

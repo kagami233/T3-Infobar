@@ -29,7 +29,7 @@ export function formatMetricsForTheme(snapshot = {}, account = null, now = Date.
     ? `${(snapshot.lastCacheRatio * 100).toFixed(1)}%` : "—";
   const partial = (snapshot.compactionHistoryComplete ?? snapshot.historyComplete) === false;
   const count = snapshot.compactionCount;
-  const compact = numeric(count) && (!partial || count > 0) ? `${partial ? "≥" : ""}${Math.round(count)}次` : "—";
+  const compact = numeric(count) ? `${partial && count > 0 ? "≥" : ""}${Math.round(count)}次` : "—";
   const context = numeric(snapshot.contextRemainingTokens) ? formatTokens(snapshot.contextRemainingTokens) : "—";
   const ref = snapshot.compactReference;
   const budget = ref?.kind === "calibrated-compaction-estimate" && numeric(ref.remainingPercent)

@@ -81,6 +81,7 @@ export function parseGeminiTranscript(text, {
   let lastOutput = null;
   const compactionKeys = new Set();
   let recordedCompactions = 0;
+  let hasReadableSteps = false;
   function countCompaction(step) {
     const event = geminiCompactionEvent(step);
     if (!event) return false;
@@ -109,7 +110,9 @@ export function parseGeminiTranscript(text, {
     } catch {
       continue;
     }
-    if (!step || countCompaction(step)) continue;
+    if (typeof step?.type !== "string") continue;
+    hasReadableSteps = true;
+    if (countCompaction(step)) continue;
     const ts = typeof step.created_at === "string" ? Date.parse(step.created_at) : null;
     if (Number.isFinite(ts)) {
       updatedAt = new Date(ts).toISOString();
@@ -206,7 +209,7 @@ export function parseGeminiTranscript(text, {
           sampleCount: recordedCompactions,
         }
       : null,
-    compactionCount: recordedCompactions || null,
+    compactionCount: hasReadableSteps || recordedCompactions > 0 ? recordedCompactions : null,
     historyComplete: false,
     compactionHistoryComplete: false,
     averageOutputTps,
