@@ -71,6 +71,7 @@ export function parseGeminiTranscript(text, {
   contextWindowTokens = GEMINI_CONTEXT_WINDOW,
   compactLimitTokens = GEMINI_COMPACT_LIMIT,
   compactionText = "",
+  compactionHistoryComplete = false,
   strictUsage = false,
 } = {}) {
   const lines = String(text).split("\n");
@@ -82,6 +83,8 @@ export function parseGeminiTranscript(text, {
   const compactionKeys = new Set();
   let recordedCompactions = 0;
   let hasReadableSteps = false;
+  let textMalformed = false;
+  let compactionMalformed = false;
   function countCompaction(step) {
     const event = geminiCompactionEvent(step);
     if (!event) return false;
@@ -101,13 +104,14 @@ export function parseGeminiTranscript(text, {
   let active = false;
   const turnOutputs = new Map();
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index].trim();
     if (!line) continue;
     let step;
     try {
       step = JSON.parse(line);
     } catch {
+      if (index !== lines.length - 1) textMalformed = true;
       continue;
     }
     if (typeof step?.type !== "string") continue;
@@ -157,9 +161,18 @@ export function parseGeminiTranscript(text, {
     }
   }
 
-  for (const line of compactionText.split("\n")) {
-    if (!line.includes('"CHECKPOINT"') && !line.includes('"COMPACTION"') && !line.includes('"CONTEXT_COMPACTION"')) continue;
-    try { countCompaction(JSON.parse(line)); } catch {}
+  const compactionLines = String(compactionText).split("\n");
+  for (let index = 0; index < compactionLines.length; index += 1) {
+    const line = compactionLines[index].trim();
+    if (!line) continue;
+    let step;
+    try {
+      step = JSON.parse(line);
+    } catch {
+      if (index !== compactionLines.length - 1) compactionMalformed = true;
+      continue;
+    }
+    countCompaction(step);
   }
 
   let averageOutputTps = null;
@@ -184,6 +197,8 @@ export function parseGeminiTranscript(text, {
     : null;
 
   const modelBadge = formatGeminiModelBadge(model);
+
+  const completeCompactions = Boolean(compactionHistoryComplete && !compactionMalformed);
 
   return {
     provider: "gemini",
@@ -210,8 +225,8 @@ export function parseGeminiTranscript(text, {
         }
       : null,
     compactionCount: hasReadableSteps || recordedCompactions > 0 ? recordedCompactions : null,
-    historyComplete: false,
-    compactionHistoryComplete: false,
+    historyComplete: Boolean(completeCompactions && !textMalformed),
+    compactionHistoryComplete: completeCompactions,
     averageOutputTps,
     // A conversation transcript cannot measure an account-wide allowance.
     // Read quota windows from the selected T3 provider's usageLimits instead.
@@ -274,6 +289,7 @@ export class GeminiTranscriptReader {
     const value = parseGeminiTranscript(text, {
       ...options,
       compactionText,
+      compactionHistoryComplete: Boolean(fullStat),
       threadId: normalized ?? chosen.conversationId,
       conversationId: chosen.conversationId,
     });

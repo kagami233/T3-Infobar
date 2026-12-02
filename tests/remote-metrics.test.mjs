@@ -29,10 +29,11 @@ async function folder(t) {
 }
 
 test("only the four native-log metrics merge into the matching remote binding", () => {
-  const result = mergeRemoteMetrics(base, document({ contextUsedTokens: 900000, usageResets: [], resetCardCount: 99 }), now);
+  const result = mergeRemoteMetrics(base, document({ contextUsedTokens: 900000, usageResets: [], resetCardCount: 99, compactionHistoryComplete: true }), now);
   assert.equal(result.averageOutputTps, 40);
   assert.equal(result.lastCacheRatio, 0.8);
   assert.equal(result.compactionCount, 2);
+  assert.equal(result.compactionHistoryComplete, true);
   assert.equal(result.compactReference.remainingPercent, 87.5);
   assert.equal(result.contextUsedTokens, 100000);
   assert.equal(mergeRemoteMetrics({ ...base, lastCacheRatio: 0.9 }, document({ lastCacheRatio: null }), now).lastCacheRatio, 0.9);
@@ -150,12 +151,17 @@ test("the remote agent follows the active SQLite binding and writes a telemetry-
     { type: "USER_INPUT", created_at: "2026-11-25T10:00:00Z", content: "PRIVATE PROMPT" },
     { type: "PLANNER_RESPONSE", created_at: "2026-11-25T10:00:10Z", input_tokens: 1000, cache_read_tokens: 2000, output_tokens: 500 },
   ].map(e => JSON.stringify(e)).join("\n"));
+  await fs.writeFile(path.join(logs, "transcript_full.jsonl"), [
+    { type: "CHECKPOINT", source: "SYSTEM", status: "DONE", step_index: 2, created_at: "2026-11-25T10:00:11Z", content: "# Resuming from a compaction\n\nPrivate" },
+  ].map(e => JSON.stringify(e)).join("\n") + "\n");
   const config = { version: 1, environmentId: env, t3Home: dir, threads: ["app-thread"] };
   const doc = await collectDocument(config, now);
   assert.equal(doc.entries[0].averageOutputTps, 50);
   assert.equal(doc.entries[0].lastCacheRatio, 2 / 3);
   assert.equal(doc.entries[0].nativeThreadId, nativeId);
-  assert.equal(doc.entries[0].compactionCount, 0);
+  assert.equal(doc.entries[0].compactionCount, 1);
+  assert.equal(doc.entries[0].compactionHistoryComplete, true);
+  assert.equal(doc.entries[0].historyComplete, true);
   assert.doesNotMatch(JSON.stringify(doc), /PRIVATE PROMPT|transcript\.jsonl|caches|tool_calls/);
   const quota = { checkedAt: new Date(now).toISOString(), windows: [{ id: "gemini-weekly", kind: "weekly", usedPercent: 50 }] };
   const withQuota = await collectDocument({ ...config, quotaSources: [{ providerInstanceId: "google" }] }, now,

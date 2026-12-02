@@ -9,9 +9,9 @@ export const IMPORT_CODEX = /^(?:import(?::|%3A)codex(?:_[0-9a-f-]+)?(?::|%3A))(
 
 const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_HEADER_BYTES = 1024 * 1024;
-const MAX_COMPACTED_CHARS = 16 * MAX_HEADER_BYTES;
+const MAX_COMPACTED_CHARS = 64 * MAX_HEADER_BYTES;
 // Rollout envelopes place the type before the potentially large payload.
-const RECORD_HEADER = /^\s*\{[^{}]*?"type"\s*:\s*"([\w./-]+)"\s*,/;
+const RECORD_HEADER = /^\s*\{[^{}]*?"type"\s*:\s*"([\w./-]+)"\s*[,}]/;
 const EVENT_PAYLOAD = /^\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"([\w./-]+)"\s*[,}]/;
 const TELEMETRY = new Set([
   "session_meta",
