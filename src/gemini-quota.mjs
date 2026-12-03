@@ -61,12 +61,13 @@ async function windowsCredentialExpiry() {
 // Google account pinned by the explicit shared-account mapping.
 export class GeminiQuotaReader {
   constructor({ now = Date.now, request = fetch, readCredential = keychainCredential,
-    renewCredential = renewKeychainCredential,
+    renewCredential = renewKeychainCredential, requestTimeoutMs = 8000,
     readExpiry = process.platform === "win32" && readCredential === keychainCredential
       ? windowsCredentialExpiry
       : async () => Date.parse((await readCredential())?.token?.expiry) } = {}) {
     this.now = now; this.request = request; this.readCredential = readCredential;
     this.readExpiry = readExpiry;
+    this.requestTimeoutMs = requestTimeoutMs;
     this.renewCredential = renewCredential; this.lastRenewalAt = -Infinity;
     this.renewalPending = false;
     this.nextLoginCheck = 0;
@@ -138,9 +139,24 @@ export class GeminiQuotaReader {
       const headers = { Authorization: `Bearer ${token.access_token}`, "Content-Type": "application/json",
         "User-Agent": "antigravity/hub/2.24.0 (aidev_client; os_type=darwin; arch=arm64; cl=963137146)" };
       const getJson = async (url, options = {}) => {
-        const response = await this.request(url, { ...options, headers, redirect: "error", signal: AbortSignal.timeout(8000) });
-        if (!response.ok) throw new Error("Quota endpoint unavailable");
-        return response.json();
+        const controller = new AbortController();
+        let timer;
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error("Quota request timed out"));
+          }, this.requestTimeoutMs);
+        });
+        try {
+          const response = await Promise.race([
+            this.request(url, { ...options, headers, redirect: "error", signal: controller.signal }),
+            timeout,
+          ]);
+          if (!response.ok) throw new Error("Quota endpoint unavailable");
+          return await Promise.race([response.json(), timeout]);
+        } finally {
+          clearTimeout(timer);
+        }
       };
       let identity = this.identities.get(tokenKey);
       if (!identity) {
