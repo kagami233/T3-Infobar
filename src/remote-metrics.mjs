@@ -42,6 +42,8 @@ export function mergeRemoteMetrics(base, document, now = Date.now()) {
   if (numeric(entry.lastCacheRatio) && entry.lastCacheRatio <= 1) value.lastCacheRatio = entry.lastCacheRatio;
   value.compactionCount = Number.isSafeInteger(entry.compactionCount) && entry.compactionCount >= 0 ? entry.compactionCount : null;
   value.historyComplete = entry.historyComplete === true;
+  value.compactionHistoryComplete = typeof entry.compactionHistoryComplete === "boolean"
+    ? entry.compactionHistoryComplete : value.historyComplete;
   // A new provider turn may not have projected token usage yet. The exact
   // native binding still permits the remote log's last observed context.
   // Projected values always take precedence; never substitute another thread.

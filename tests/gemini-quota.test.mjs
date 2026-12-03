@@ -198,3 +198,18 @@ test("quota transport follows the native model binding and separates Gemini from
     { id: "gemini-carbon-weekly", kind: "weekly", usedPercent: 99, resetsAt: weekly }] } };
   assert.deepEqual(nativeQuotaAccount(scoped, context, now).usageResets.map(w => w.usedPercent), [70]);
 });
+
+test("stalled quota response body times out and aborts instead of hanging", async () => {
+  let aborted = false;
+  const reader = new GeminiQuotaReader({
+    now: () => now,
+    requestTimeoutMs: 25,
+    readCredential: async () => ({ token: { access_token: "test-token", expiry: new Date(now + 3600000).toISOString() } }),
+    request: async (_, options) => {
+      options.signal.addEventListener("abort", () => { aborted = true; });
+      return { ok: true, json: () => new Promise(() => {}) };
+    },
+  });
+  assert.equal(await reader.read(source), null);
+  assert.equal(aborted, true);
+});

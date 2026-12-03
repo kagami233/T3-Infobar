@@ -6,6 +6,29 @@ const GEMINI_CONTEXT_WINDOW = 1_000_000;
 const GEMINI_COMPACT_LIMIT = 800_000; // 80% of 1M context window
 
 const numeric = v => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const COMPLETED = new Set(["DONE", "COMPLETED", "SUCCEEDED", "SUCCESS"]);
+
+export function geminiCompactionEvent(step) {
+  const status = typeof step?.status === "string" ? step.status.toUpperCase() : null;
+  if (step?.type === "CHECKPOINT") {
+    // Antigravity leaves this system checkpoint only in transcript_full.jsonl.
+    if (step.source !== "SYSTEM" || !COMPLETED.has(status) ||
+        typeof step.content !== "string" || !/^# Resuming from a compaction(?:\r?\n|$)/.test(step.content)) return null;
+  } else if (!["COMPACTION", "CONTEXT_COMPACTION"].includes(step?.type) ||
+      (status !== null && !COMPLETED.has(status))) return null;
+
+  const event = { type: "CONTEXT_COMPACTION" };
+  if (typeof step.compaction_id === "string" && /^[\w:.-]{1,128}$/.test(step.compaction_id)) {
+    event.compaction_id = step.compaction_id;
+  }
+  if (Number.isSafeInteger(step.step_index) && step.step_index >= 0) event.step_index = step.step_index;
+  if (typeof step.created_at === "string" && Number.isFinite(Date.parse(step.created_at))) event.created_at = step.created_at;
+  return event;
+}
+
+export function fullGeminiTranscript(file) {
+  return path.join(path.dirname(file), "transcript_full.jsonl");
+}
 
 export function formatGeminiModelBadge(rawModel) {
   if (typeof rawModel !== "string" || !rawModel.trim()) return null;
@@ -47,7 +70,8 @@ export function parseGeminiTranscript(text, {
   conversationId = null,
   contextWindowTokens = GEMINI_CONTEXT_WINDOW,
   compactLimitTokens = GEMINI_COMPACT_LIMIT,
-  recordedCompactionsOnly = false,
+  compactionText = "",
+  compactionHistoryComplete = false,
   strictUsage = false,
 } = {}) {
   const lines = String(text).split("\n");
@@ -56,8 +80,22 @@ export function parseGeminiTranscript(text, {
   let lastInput = null;
   let lastCacheRead = null;
   let lastOutput = null;
-  let prevTotalInput = null;
-  let compactionCount = 0;
+  const compactionKeys = new Set();
+  let recordedCompactions = 0;
+  let hasReadableSteps = false;
+  let textMalformed = false;
+  let compactionMalformed = false;
+  function countCompaction(step) {
+    const event = geminiCompactionEvent(step);
+    if (!event) return false;
+    const keys = [];
+    if (event.compaction_id) keys.push(`id:${event.compaction_id}`);
+    if (event.step_index !== undefined) keys.push(`step:${event.step_index}`);
+    if (!keys.length && event.created_at) keys.push(`time:${Date.parse(event.created_at)}`);
+    if (keys.length && !keys.some(key => compactionKeys.has(key))) recordedCompactions += 1;
+    for (const key of keys) compactionKeys.add(key);
+    return true;
+  }
 
   let turnStartMs = null;
   let turnEndMs = null;
@@ -66,15 +104,19 @@ export function parseGeminiTranscript(text, {
   let active = false;
   const turnOutputs = new Map();
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index].trim();
     if (!line) continue;
     let step;
     try {
       step = JSON.parse(line);
     } catch {
+      if (index !== lines.length - 1) textMalformed = true;
       continue;
     }
+    if (typeof step?.type !== "string") continue;
+    hasReadableSteps = true;
+    if (countCompaction(step)) continue;
     const ts = typeof step.created_at === "string" ? Date.parse(step.created_at) : null;
     if (Number.isFinite(ts)) {
       updatedAt = new Date(ts).toISOString();
@@ -89,15 +131,6 @@ export function parseGeminiTranscript(text, {
       turnOutputTokens = 0;
       turnOutputs.clear();
       active = true;
-      if (!recordedCompactionsOnly && typeof step.content === "string" && /(?:^|\s)\/compact(?:\s|$)/i.test(step.content)) {
-        compactionCount += 1;
-      }
-      continue;
-    }
-
-    if (["COMPACTION", "CONTEXT_COMPACTION", ...(recordedCompactionsOnly ? [] : ["SUMMARY"])].includes(step.type)) {
-      compactionCount += 1;
-      prevTotalInput = null;
       continue;
     }
 
@@ -108,14 +141,6 @@ export function parseGeminiTranscript(text, {
       const inTok = numeric(step.input_tokens) ? step.input_tokens : strictUsage ? null : 0;
       const cacheTok = numeric(step.cache_read_tokens) ? step.cache_read_tokens : strictUsage ? null : 0;
       const outTok = numeric(step.output_tokens) ? step.output_tokens : strictUsage ? null : 0;
-      const totalIn = inTok !== null && cacheTok !== null ? inTok + cacheTok : null;
-
-      // Detect implicit/auto context compaction when total prompt tokens drop by >35% (>30k tokens)
-      if (!recordedCompactionsOnly && prevTotalInput !== null && prevTotalInput >= 50_000 && totalIn > 0 && totalIn < prevTotalInput * 0.65) {
-        compactionCount += 1;
-      }
-      if (totalIn > 0) prevTotalInput = totalIn;
-
       lastInput = inTok;
       lastCacheRead = cacheTok;
       lastOutput = outTok;
@@ -134,6 +159,20 @@ export function parseGeminiTranscript(text, {
     } else if (Number.isFinite(ts) && turnStartMs !== null) {
       turnEndMs = ts;
     }
+  }
+
+  const compactionLines = String(compactionText).split("\n");
+  for (let index = 0; index < compactionLines.length; index += 1) {
+    const line = compactionLines[index].trim();
+    if (!line) continue;
+    let step;
+    try {
+      step = JSON.parse(line);
+    } catch {
+      if (index !== compactionLines.length - 1) compactionMalformed = true;
+      continue;
+    }
+    countCompaction(step);
   }
 
   let averageOutputTps = null;
@@ -159,6 +198,8 @@ export function parseGeminiTranscript(text, {
 
   const modelBadge = formatGeminiModelBadge(model);
 
+  const completeCompactions = Boolean(compactionHistoryComplete && !compactionMalformed);
+
   return {
     provider: "gemini",
     threadId: threadId ?? conversationId,
@@ -180,11 +221,12 @@ export function parseGeminiTranscript(text, {
           remainingPercent: compactRemainingPercent,
           reserve: 0,
           source: "gemini-800k-threshold",
-          sampleCount: compactionCount,
+          sampleCount: recordedCompactions,
         }
       : null,
-    compactionCount,
-    historyComplete: !recordedCompactionsOnly,
+    compactionCount: hasReadableSteps || recordedCompactions > 0 ? recordedCompactions : null,
+    historyComplete: Boolean(completeCompactions && !textMalformed),
+    compactionHistoryComplete: completeCompactions,
     averageOutputTps,
     // A conversation transcript cannot measure an account-wide allowance.
     // Read quota windows from the selected T3 provider's usageLimits instead.
@@ -200,6 +242,7 @@ export class GeminiTranscriptReader {
     providersRoot = path.join(os.homedir(), ".t3/userdata/providers/antigravity"),
   } = {}) {
     this.providersRoot = providersRoot;
+    this.snapshots = new Map();
   }
 
   async findTranscriptFiles() {
@@ -214,7 +257,7 @@ export class GeminiTranscriptReader {
         const conversationId = brainIdx >= 0 ? parts[brainIdx + 1]?.toLowerCase() : null;
         try {
           const stat = await fs.stat(fullPath);
-          if (stat.isFile()) files.push({ file: fullPath, conversationId, mtimeMs: stat.mtimeMs });
+          if (stat.isFile()) files.push({ file: fullPath, conversationId, mtimeMs: stat.mtimeMs, size: stat.size });
         } catch {}
       }
     } catch {}
@@ -231,11 +274,28 @@ export class GeminiTranscriptReader {
     const exact = normalized ? files.find(f => f.conversationId === normalized) : null;
     if (normalized && !exact) throw new Error("当前聊天没有匹配的 Gemini 会话记录。");
     const chosen = exact ?? files[0];
-    const text = await fs.readFile(chosen.file, "utf8");
-    return parseGeminiTranscript(text, {
+    const full = fullGeminiTranscript(chosen.file);
+    const fullStat = await fs.stat(full).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    const key = JSON.stringify([chosen.mtimeMs, chosen.size, fullStat?.mtimeMs, fullStat?.size, options]);
+    const cached = this.snapshots.get(chosen.file);
+    if (cached?.key === key) return { ...cached.value };
+    const [text, compactionText] = await Promise.all([
+      fs.readFile(chosen.file, "utf8"),
+      fullStat ? fs.readFile(full, "utf8") : "",
+    ]);
+    const value = parseGeminiTranscript(text, {
       ...options,
+      compactionText,
+      compactionHistoryComplete: Boolean(fullStat),
       threadId: normalized ?? chosen.conversationId,
       conversationId: chosen.conversationId,
     });
+    this.snapshots.delete(chosen.file);
+    this.snapshots.set(chosen.file, { key, value });
+    if (this.snapshots.size > 8) this.snapshots.delete(this.snapshots.keys().next().value);
+    return { ...value };
   }
 }

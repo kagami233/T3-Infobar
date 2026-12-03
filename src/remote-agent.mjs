@@ -6,23 +6,29 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { resolveT3Session, resolveT3QuotaRestriction } from "./t3-session.mjs";
 import { RolloutReader, UUID } from "./reader.mjs";
-import { GeminiTranscriptReader, parseGeminiTranscript } from "./gemini-reader.mjs";
+import { fullGeminiTranscript, geminiCompactionEvent, GeminiTranscriptReader, parseGeminiTranscript } from "./gemini-reader.mjs";
 import { estimateCompaction } from "./compaction-estimate.mjs";
 import { GeminiQuotaReader } from "./gemini-quota.mjs";
 import { activeRegistrations, collectorRevision } from "./remote-registration.mjs";
 
+const GEMINI_STEP_TYPE = /^\s*\{[^{}]*?"type"\s*:\s*"([\w.-]+)"\s*[,}]/;
+const GEMINI_COMPACTION_TYPES = new Set(["CHECKPOINT", "COMPACTION", "CONTEXT_COMPACTION"]);
+const GEMINI_LINE_LIMIT = 4 * 1024 * 1024;
+const GEMINI_COMPACTION_LINE_LIMIT = 16 * 1024 * 1024;
+
 // This module runs on the machine that owns the logs. Only the allowlisted
 // numeric summaries below are written to snapshots.json for transport.
-export async function geminiTelemetry(file) {
+export async function geminiTelemetry(file, { compactionsOnly = false } = {}) {
   const stat = await fs.stat(file);
-  let pending = "", dropping = false, bytes = 0, complete = true;
+  let pending = "", dropping = false, limit = GEMINI_LINE_LIMIT, bytes = 0, complete = true;
   const events = [], seen = new Set();
-  function accept(line) {
+  function accept(line, isFinal = false) {
     if (!line.trim()) return;
     let e;
-    try { e = JSON.parse(line); } catch { complete = false; return; }
-    if (!["USER_INPUT", "PLANNER_RESPONSE", "TOOL_RESPONSE", "TOOL_RESULT", "COMPACTION", "CONTEXT_COMPACTION"].includes(e.type)) return;
-    const event = { type: e.type };
+    try { e = JSON.parse(line); } catch { if (!isFinal) complete = false; return; }
+    const completion = geminiCompactionEvent(e);
+    if (!completion && (compactionsOnly || !["USER_INPUT", "PLANNER_RESPONSE", "TOOL_RESPONSE", "TOOL_RESULT"].includes(e?.type))) return;
+    const event = completion ?? { type: e.type };
     if (typeof e.created_at === "string" && Number.isFinite(Date.parse(e.created_at))) event.created_at = e.created_at;
     if (Number.isSafeInteger(e.step_index) && e.step_index >= 0) event.step_index = e.step_index;
     for (const key of ["input_tokens", "cache_read_tokens", "output_tokens"]) {
@@ -38,20 +44,29 @@ export async function geminiTelemetry(file) {
     if (bytes > 64 * 1024 * 1024) throw new Error("Telemetry exceeds the retained event limit");
     events.push(encoded);
   }
+  function append(part) {
+    if (dropping) return;
+    pending += part;
+    if (pending.length <= limit) return;
+    const type = GEMINI_STEP_TYPE.exec(pending.slice(0, 1024))?.[1];
+    if (GEMINI_COMPACTION_TYPES.has(type) && limit === GEMINI_LINE_LIMIT) {
+      limit = GEMINI_COMPACTION_LINE_LIMIT;
+      return;
+    }
+    if (!compactionsOnly || !type || GEMINI_COMPACTION_TYPES.has(type)) complete = false;
+    pending = "";
+    dropping = true;
+  }
   if (stat.size) for await (const chunk of createReadStream(file, { encoding: "utf8", end: stat.size - 1 })) {
     let start = 0, end;
     while ((end = chunk.indexOf("\n", start)) >= 0) {
-      const part = chunk.slice(start, end);
-      if (!dropping && pending.length + part.length <= 4 * 1024 * 1024) accept(pending + part);
-      else complete = false;
-      pending = ""; dropping = false; start = end + 1;
+      append(chunk.slice(start, end));
+      if (!dropping) accept(pending);
+      pending = ""; dropping = false; limit = GEMINI_LINE_LIMIT; start = end + 1;
     }
-    if (!dropping) {
-      pending += chunk.slice(start);
-      if (pending.length > 4 * 1024 * 1024) { pending = ""; dropping = true; complete = false; }
-    }
+    append(chunk.slice(start));
   }
-  if (pending && !dropping) accept(pending);
+  if (pending && !dropping) accept(pending, true);
   return { text: events.join("\n"), complete };
 }
 
@@ -83,16 +98,28 @@ export async function collectThread(appThreadId, { t3Home = process.env.T3CODE_H
     const reader = new GeminiTranscriptReader({ providersRoot: path.join(t3Home, "userdata/providers/antigravity") });
     const candidates = (await reader.findTranscriptFiles()).filter(f => f.conversationId === binding.nativeId.toLowerCase());
     if (candidates.length !== 1) throw new Error("No unambiguous Gemini transcript for this binding");
-    const file = candidates[0].file, stat = await fs.stat(file), key = `${stat.mtimeMs}:${stat.size}`;
+    const file = candidates[0].file, stat = await fs.stat(file);
+    const full = fullGeminiTranscript(file);
+    const fullStat = await fs.stat(full).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    const key = JSON.stringify([stat.mtimeMs, stat.size, fullStat?.mtimeMs, fullStat?.size]);
     let cached = geminiCache.get(file);
     if (cached?.key !== key) {
-      cached = { key, telemetry: await geminiTelemetry(file) };
+      const [telemetry, compactions] = await Promise.all([
+        geminiTelemetry(file),
+        fullStat ? geminiTelemetry(full, { compactionsOnly: true }) : null,
+      ]);
+      cached = { key, telemetry, compactions };
       geminiCache.set(file, cached);
       if (geminiCache.size > 8) geminiCache.delete(geminiCache.keys().next().value);
     }
     data = parseGeminiTranscript(cached.telemetry.text, {
       threadId: binding.nativeId, contextWindowTokens: binding.contextWindowTokens || 1_000_000,
-      recordedCompactionsOnly: true, strictUsage: true,
+      compactionText: cached.compactions?.text,
+      compactionHistoryComplete: Boolean(fullStat && cached.compactions?.complete),
+      strictUsage: true,
     });
   } else throw new Error("Unsupported native provider");
   const quotaSource = quotaSources.find(s => s.providerInstanceId === binding.providerInstanceId);
@@ -104,6 +131,7 @@ export async function collectThread(appThreadId, { t3Home = process.env.T3CODE_H
     updatedAt: data.updatedAt, status: data.status,
     averageOutputTps: data.averageOutputTps, lastCacheRatio: data.lastCacheRatio,
     compactionCount: data.compactionCount, historyComplete: data.historyComplete,
+    compactionHistoryComplete: data.compactionHistoryComplete,
     contextUsedTokens: data.contextUsedTokens, contextWindowTokens: data.contextWindowTokens,
     contextRemainingTokens: data.contextRemainingTokens, compactReference: data.compactReference };
 }

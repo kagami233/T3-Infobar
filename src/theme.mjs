@@ -27,7 +27,9 @@ export function formatMetricsForTheme(snapshot = {}, account = null, now = Date.
   const speed = numeric(snapshot.averageOutputTps) ? `${snapshot.averageOutputTps.toFixed(1)} tok/s` : "—";
   const cache = numeric(snapshot.lastCacheRatio) && snapshot.lastCacheRatio <= 1
     ? `${(snapshot.lastCacheRatio * 100).toFixed(1)}%` : "—";
-  const compact = numeric(snapshot.compactionCount) ? `${Math.round(snapshot.compactionCount)}次` : "—";
+  const partial = (snapshot.compactionHistoryComplete ?? snapshot.historyComplete) === false;
+  const count = snapshot.compactionCount;
+  const compact = numeric(count) ? `${partial && count > 0 ? "≥" : ""}${Math.round(count)}次` : "—";
   const context = numeric(snapshot.contextRemainingTokens) ? formatTokens(snapshot.contextRemainingTokens) : "—";
   const ref = snapshot.compactReference;
   const budget = ref?.kind === "calibrated-compaction-estimate" && numeric(ref.remainingPercent)

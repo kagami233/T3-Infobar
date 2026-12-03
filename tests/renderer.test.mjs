@@ -170,6 +170,18 @@ test("mounts inside T3 [data-slot='composer-host'] and renders Codex-InfoBar met
   assert.match(text, /3张/);
 });
 
+test("displays zero recorded compactions even with partial history", () => {
+  const env = environment(`/threads/${THREAD}`);
+  const metric = () => env.host.shadowRoot.children[1].children
+    .find(item => item.getAttribute("data-metric") === "compact").children[1].textContent;
+  env.api.update(codexSnapshot({ compactionCount: 0, compactionHistoryComplete: false }));
+  assert.equal(metric(), "0次");
+  env.api.update(codexSnapshot({ compactionCount: 2, compactionHistoryComplete: false }));
+  assert.equal(metric(), "≥2次");
+  env.api.update(codexSnapshot({ compactionCount: null, compactionHistoryComplete: false }));
+  assert.equal(metric(), "—");
+});
+
 test("Codex quota and cards only display for the active T3 account", () => {
   const env = environment();
   const session = codexSnapshot({ provider: "codex", providerInstanceId: "codex",
