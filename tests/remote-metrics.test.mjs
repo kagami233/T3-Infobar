@@ -212,3 +212,22 @@ test("a fork reads only its own ordinal range, retaining the binding check after
   await write();
   assert.equal((await reader.snapshot(nativeId)).status, "unavailable");
 });
+
+test("runAgent watchdog triggers onStall when a collection cycle hangs", async t => {
+  const dir = await folder(t);
+  const configPath = path.join(dir, "collector.json");
+  await fs.writeFile(configPath, JSON.stringify({ version: 1, environmentId: env, threads: [] }));
+  let stalled = false;
+  let release;
+  const hung = new Promise(resolve => { release = resolve; });
+  await runAgent(configPath, {
+    cycleTimeoutMs: 40,
+    collect: () => hung,
+    onStall: () => {
+      stalled = true;
+      release({ version: 1, collectorRevision, environmentId: env, collectedAt: Date.now(), entries: [] });
+    },
+  });
+  assert.equal(stalled, true);
+  await assert.rejects(() => fs.stat(path.join(dir, "snapshots.json")), { code: "ENOENT" });
+});

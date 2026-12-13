@@ -247,20 +247,24 @@ export class GeminiTranscriptReader {
 
   async findTranscriptFiles() {
     const files = [];
-    try {
-      for await (const entry of fs.glob("*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl", {
-        cwd: this.providersRoot,
-      })) {
-        const fullPath = path.join(this.providersRoot, entry);
-        const parts = entry.split(/[\\/]/);
-        const brainIdx = parts.indexOf("brain");
-        const conversationId = brainIdx >= 0 ? parts[brainIdx + 1]?.toLowerCase() : null;
+    let accounts;
+    try { accounts = await fs.readdir(this.providersRoot, { withFileTypes: true }); } catch { return files; }
+    for (const account of accounts) {
+      if (!account.isDirectory() && !account.isSymbolicLink()) continue;
+      const brainDir = path.join(this.providersRoot, account.name, "antigravity-acp", "brain");
+      let conversations;
+      try { conversations = await fs.readdir(brainDir, { withFileTypes: true }); } catch { continue; }
+      for (const conv of conversations) {
+        if (!conv.isDirectory() && !conv.isSymbolicLink()) continue;
+        const fullPath = path.join(brainDir, conv.name, ".system_generated", "logs", "transcript.jsonl");
         try {
           const stat = await fs.stat(fullPath);
-          if (stat.isFile()) files.push({ file: fullPath, conversationId, mtimeMs: stat.mtimeMs, size: stat.size });
+          if (stat.isFile()) {
+            files.push({ file: fullPath, conversationId: conv.name.toLowerCase(), mtimeMs: stat.mtimeMs, size: stat.size });
+          }
         } catch {}
       }
-    } catch {}
+    }
     files.sort((a, b) => b.mtimeMs - a.mtimeMs);
     return files;
   }

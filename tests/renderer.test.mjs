@@ -509,3 +509,74 @@ test("buildT3Theme produces valid T3 Code theme JSON for both Gemini and Codex s
   assert.equal(staticMetrics.countdown, "—");
   assert.equal(staticMetrics.slot7Value, "—");
 });
+
+test("mounts independent HUDs inside split-pane composers and cleans up closed panes", () => {
+  let now = 1000;
+  const parent = new Element("main");
+  const left = new Element("form");
+  left.setAttribute("data-chat-composer-form", "");
+  left.__reactFiber$test = {
+    memoizedState: {
+      memoizedState: { environmentId: REMOTE_ENV, projection: { thread: { id: THREAD } } },
+      next: null,
+    },
+    return: null,
+  };
+  const right = new Element("form");
+  right.setAttribute("data-chat-composer-form", "");
+  right.__reactFiber$test = {
+    memoizedState: {
+      memoizedState: { environmentId: REMOTE_ENV, projection: { thread: { id: OTHER } } },
+      next: null,
+    },
+    return: null,
+  };
+  parent.append(left, right);
+  let forms = [left, right];
+  const nodes = [];
+  const window = {
+    location: { href: `t3code://app/#/${REMOTE_ENV}/${THREAD}` },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const document = {
+    createElement(tag) { const node = new Element(tag); nodes.push(node); return node; },
+    createElementNS(_ns, tag) { return this.createElement(tag); },
+    querySelectorAll(selector) {
+      if (selector === "[data-chat-composer-form]") return forms;
+      if (selector === "#t3-metrics-hud, #codex-metrics-hud") {
+        return nodes.filter(node => node.isConnected && ["t3-metrics-hud", "codex-metrics-hud"].includes(node.id));
+      }
+      return [];
+    },
+  };
+  const context = vm.createContext({
+    window, document, URL, innerHeight: 900, innerWidth: 1600,
+    getComputedStyle() { return { display: "block", visibility: "visible" }; },
+    Date: { now: () => now, parse: Date.parse },
+    setInterval() { return 1; },
+    clearInterval() {},
+  });
+  vm.runInContext(source, context);
+  const api = window.__T3_METRICS_HUD__;
+  const panes = api.getPanes();
+  assert.equal(panes.length, 2);
+  assert.equal(panes[0].context.threadId, THREAD);
+  assert.equal(panes[1].context.threadId, OTHER);
+  assert.equal(left.children.length, 1);
+  assert.equal(right.children.length, 1);
+
+  api.updatePane(panes[0].paneId, codexSnapshot({ environmentId: REMOTE_ENV, threadId: THREAD, averageOutputTps: 12.3, provider: "gemini", modelBadge: "Hydrogen·High" }));
+  api.updatePane(panes[1].paneId, codexSnapshot({ environmentId: REMOTE_ENV, threadId: OTHER, averageOutputTps: 45.6, provider: "gemini", modelBadge: "Neon·High" }));
+  assert.match(left.children[0].shadowRoot.content(), /12\.3 tok\/s/);
+  assert.match(left.children[0].shadowRoot.content(), /Hydrogen·High/);
+  assert.match(right.children[0].shadowRoot.content(), /45\.6 tok\/s/);
+  assert.match(right.children[0].shadowRoot.content(), /Neon·High/);
+
+  // Closing the right split pane removes its HUD while keeping the primary pane intact.
+  forms = [left];
+  assert.equal(api.getPanes().length, 1);
+  assert.equal(right.children.length, 0);
+  assert.equal(left.children.length, 1);
+  api.remove();
+});

@@ -160,22 +160,38 @@ export async function collectDocument(config, now = Date.now(), { quotaReader = 
   return { version: 1, collectorRevision, environmentId, collectedAt: now, entries };
 }
 
-export async function runAgent(configPath, { once = false, snapshotFile = "snapshots.json" } = {}) {
+export async function runAgent(configPath, { once = false, snapshotFile = "snapshots.json",
+  cycleTimeoutMs = 45000, collect = collectDocument,
+  onStall = () => { console.error(`[${new Date().toISOString()}] InfoBar collector cycle stalled; exiting for restart.`); process.exit(1); } } = {}) {
   if (typeof snapshotFile !== "string" || snapshotFile.length > 100 || !/^[a-zA-Z0-9_.-]+\.json$/.test(snapshotFile)) throw new Error("Invalid snapshot filename");
   let stopping = false;
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { stopping = true; });
   do {
-    const config = JSON.parse(await fs.readFile(configPath, "utf8"));
-    const document = await collectDocument(config, Date.now(), { directory: path.dirname(configPath) });
-    if (!once) void nativeQuotaReader.maintainLogin(config.t3Home || process.env.T3CODE_HOME || path.join(os.homedir(), ".t3"));
-    document.collectedAt = Date.now();
-    const destination = path.join(path.dirname(configPath), snapshotFile);
-    const temp = `${destination}.${randomUUID()}.tmp`;
+    let intervalMs = 2000;
+    let stalled = false;
+    const watchdog = !once && Number.isFinite(cycleTimeoutMs) && cycleTimeoutMs > 0
+      ? setTimeout(() => { stalled = true; stopping = true; onStall(); }, cycleTimeoutMs)
+      : null;
     try {
-      await fs.writeFile(temp, JSON.stringify(document) + "\n", { flag: "wx", mode: 0o600 });
-      await fs.rename(temp, destination);
-    } finally { await fs.rm(temp, { force: true }); }
-    if (!once && !stopping) await new Promise(resolve => setTimeout(resolve, Math.max(1000, Math.min(30000, config.intervalMs || 2000))));
+      const config = JSON.parse(await fs.readFile(configPath, "utf8"));
+      intervalMs = Math.max(1000, Math.min(30000, config.intervalMs || 2000));
+      const document = await collect(config, Date.now(), { directory: path.dirname(configPath) });
+      if (stalled) break;
+      if (!once) void nativeQuotaReader.maintainLogin(config.t3Home || process.env.T3CODE_HOME || path.join(os.homedir(), ".t3"));
+      document.collectedAt = Date.now();
+      const destination = path.join(path.dirname(configPath), snapshotFile);
+      const temp = `${destination}.${randomUUID()}.tmp`;
+      try {
+        await fs.writeFile(temp, JSON.stringify(document) + "\n", { flag: "wx", mode: 0o600 });
+        await fs.rename(temp, destination);
+      } finally { await fs.rm(temp, { force: true }); }
+    } catch (error) {
+      if (once) throw error;
+      console.error(`[${new Date().toISOString()}] InfoBar collector cycle failed: ${error?.message || error}`);
+    } finally {
+      if (watchdog) clearTimeout(watchdog);
+    }
+    if (!once && !stopping) await new Promise(resolve => setTimeout(resolve, intervalMs));
   } while (!once && !stopping);
 }
 

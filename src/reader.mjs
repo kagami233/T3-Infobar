@@ -128,6 +128,36 @@ async function telemetryText(file, size, threadId) {
   return lines.join("\n");
 }
 
+async function findRolloutFiles(root, name) {
+  const files = [];
+  let years;
+  try { years = await fs.readdir(root, { withFileTypes: true }); } catch { return files; }
+  for (const year of years) {
+    if (!year.isDirectory() && !year.isSymbolicLink()) continue;
+    const yearDir = path.join(root, year.name);
+    let months;
+    try { months = await fs.readdir(yearDir, { withFileTypes: true }); } catch { continue; }
+    for (const month of months) {
+      if (!month.isDirectory() && !month.isSymbolicLink()) continue;
+      const monthDir = path.join(yearDir, month.name);
+      let days;
+      try { days = await fs.readdir(monthDir, { withFileTypes: true }); } catch { continue; }
+      for (const day of days) {
+        if (!day.isDirectory() && !day.isSymbolicLink()) continue;
+        const dayDir = path.join(monthDir, day.name);
+        let entries;
+        try { entries = await fs.readdir(dayDir, { withFileTypes: true }); } catch { continue; }
+        for (const entry of entries) {
+          if (entry.name.startsWith("rollout-") && name.test(entry.name)) {
+            files.push(path.join(dayDir, entry.name));
+          }
+        }
+      }
+    }
+  }
+  return files;
+}
+
 export class RolloutReader {
   constructor({ codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), scanIntervalMs = 3000 } = {}) {
     this.root = path.join(codexHome, "sessions");
@@ -169,11 +199,8 @@ export class RolloutReader {
     const now = Date.now();
     let indexed = this.paths.get(threadId);
     if (!indexed || now - indexed.scannedAt >= this.scanIntervalMs) {
-      const files = [];
       const name = new RegExp(`-${threadId}(?:_[0-9a-f-]{36})?\\.jsonl$`, "i");
-      for await (const entry of fs.glob(`*/*/*/rollout-*-${threadId}*.jsonl`, { cwd: this.root })) {
-        if (name.test(path.basename(entry))) files.push(path.join(this.root, entry));
-      }
+      const files = await findRolloutFiles(this.root, name);
       indexed = { files, scannedAt: now };
       this.paths.set(threadId, indexed);
     }

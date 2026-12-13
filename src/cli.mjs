@@ -269,38 +269,43 @@ async function attach() {
               }
             }
             await client.evaluate("window.__CODEX_METRICS_ACCOUNT__?.tickAutoReset?.()");
-            const { context, selection } = await client.evaluate(`(() => {
+            const panes = await client.evaluate(`(() => {
               const hud = window.__T3_METRICS_HUD__;
-              return { context: hud.getThreadContext(), selection: hud.getComposerSelection() };
+              if (typeof hud.getPanes === "function") return hud.getPanes();
+              return [{ paneId: "primary", context: hud.getThreadContext(), selection: hud.getComposerSelection() }];
             })()`);
-            const id = context.threadId;
-            if (!id && !selection) continue;
-            const key = sessionKey(context);
-            const runtime = await readT3Runtime(client, context);
-            const hostEnvironmentId = runtime.localEnvironmentId ?? localEnvironmentId;
-            const remote = context.environmentId && context.environmentId !== hostEnvironmentId;
-            const localSelection = !remote && selection?.environmentId === hostEnvironmentId ? selection : null;
-            if (!id && !localSelection) continue;
-            const data = remote ? await remoteMetrics.read(client, runtime.snapshot)
-              : { ...await resolveSnapshot(context.appThreadId ?? id, client, sharedSnapshots.get(key)?.snapshot, localSelection), ...context };
-            if (data.providerInstanceId && (id || context.environmentId)) {
-              const accountContext = {
-                provider: data.provider, providerInstanceId: data.providerInstanceId,
-                model: data.model, threadId: id, environmentId: context.environmentId,
-              };
-              quotaClient = client;
-              const remoteAccount = nativeQuotaAccount(data, accountContext) ?? await readAccount(client, accountContext);
-              const account = applyQuotaRestriction(await sharedQuota.reference(remoteAccount, accountContext, hostEnvironmentId), data);
-              await client.evaluate(`window.__T3_METRICS_HUD__?.updateAccount(${JSON.stringify(account)})`);
-            } else {
-              await client.evaluate("window.__T3_METRICS_HUD__?.updateAccount(null)");
+            for (const pane of Array.isArray(panes) ? panes : []) {
+              const { paneId, context, selection } = pane ?? {};
+              if (!context) continue;
+              const id = context.threadId;
+              if (!id && !selection) continue;
+              const key = sessionKey(context);
+              const runtime = await readT3Runtime(client, context);
+              const hostEnvironmentId = runtime.localEnvironmentId ?? localEnvironmentId;
+              const remote = context.environmentId && context.environmentId !== hostEnvironmentId;
+              const localSelection = !remote && selection?.environmentId === hostEnvironmentId ? selection : null;
+              if (!id && !localSelection) continue;
+              const data = remote ? await remoteMetrics.read(client, runtime.snapshot)
+                : { ...await resolveSnapshot(context.appThreadId ?? id, client, sharedSnapshots.get(key)?.snapshot, localSelection), ...context };
+              if (data.providerInstanceId && (id || context.environmentId)) {
+                const accountContext = {
+                  provider: data.provider, providerInstanceId: data.providerInstanceId,
+                  model: data.model, threadId: id, environmentId: context.environmentId,
+                };
+                quotaClient = client;
+                const remoteAccount = nativeQuotaAccount(data, accountContext) ?? await readAccount(client, accountContext);
+                const account = applyQuotaRestriction(await sharedQuota.reference(remoteAccount, accountContext, hostEnvironmentId), data);
+                await client.evaluate(`window.__T3_METRICS_HUD__?.updatePaneAccount?.(${JSON.stringify(paneId)}, ${JSON.stringify(account)})`);
+              } else {
+                await client.evaluate(`window.__T3_METRICS_HUD__?.updatePaneAccount?.(${JSON.stringify(paneId)}, null)`);
+              }
+              if (id) {
+                sharedSnapshots.delete(key);
+                sharedSnapshots.set(key, { snapshot: data, receivedAt: Date.now() });
+                if (sharedSnapshots.size > 64) sharedSnapshots.delete(sharedSnapshots.keys().next().value);
+              }
+              await client.evaluate(`window.__T3_METRICS_HUD__.updatePane(${JSON.stringify(paneId)}, ${JSON.stringify(data)})`);
             }
-            if (id) {
-              sharedSnapshots.delete(key);
-              sharedSnapshots.set(key, { snapshot: data, receivedAt: Date.now() });
-              if (sharedSnapshots.size > 64) sharedSnapshots.delete(sharedSnapshots.keys().next().value);
-            }
-            await client.evaluate(`window.__T3_METRICS_HUD__.update(${JSON.stringify(data)})`);
           } catch (error) {
             if (!error.transient) {
               try { await client.evaluate("window.__T3_METRICS_HUD__?.remove()"); } catch {}
