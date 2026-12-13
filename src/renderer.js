@@ -13,26 +13,13 @@
   window[KEY]?.remove?.();
   if (window[LEGACY_KEY] && window[LEGACY_KEY] !== window[KEY]) window[LEGACY_KEY]?.remove?.();
 
-  let snapshot = null;
-  let accountSnapshot = null;
-  let receivedAt = 0;
   let collectorAt = 0;
   let position = "inside";
   let removed = false;
-  let mounted = false;
-  let lastRoute = null;
-  let lastView = "";
-  let cardsMetric = null;
+  let nextPaneNumber = 1;
   const snapshots = new Map();
   const instanceId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const host = document.createElement("div");
-  host.id = HOST_ID;
-  host.setAttribute("data-t3-metrics-hud", "true");
-  host.setAttribute("data-codex-metrics-hud", "true");
-  host.setAttribute("data-position", position);
-
-  const layoutStyle = document.createElement("style");
-  layoutStyle.textContent = `
+  const LAYOUT_CSS = `
     [data-chat-composer-form]:has(#${HOST_ID}[data-position="inside"]),
     [data-slot="composer-host"]:has(> #${HOST_ID}[data-position="inside"]),
     [data-composer-layout="single-line"]:has(> [data-composer-body] > #${HOST_ID}[data-position="inside"]) {
@@ -42,11 +29,7 @@
       border-radius: var(--composer-border-radius, 20px) !important;
     }
   `;
-  host.appendChild(layoutStyle);
-
-  const shadow = host.attachShadow({ mode: "open" });
-  const style = document.createElement("style");
-  style.textContent = `
+  const BAR_CSS = `
     :host { display:block; min-width:0; max-width:100%; margin:6px 0;
       flex:0 0 auto; box-sizing:border-box;
       color:var(--muted-foreground, var(--color-token-text-secondary, #a6a6a6));
@@ -72,12 +55,45 @@
     .value, .quota-label { color:var(--foreground, var(--color-token-text-primary, inherit)); font-variant-numeric:tabular-nums; font-weight:500; }
     @media(max-width:600px) { .bar { gap:3px 10px; padding:4px 8px; } }
   `;
-  const bar = document.createElement("div");
-  bar.className = "bar";
-  bar.setAttribute("role", "status");
-  bar.setAttribute("aria-live", "off");
-  bar.setAttribute("aria-label", "T3 InfoBar 会话统计");
-  shadow.append(style, bar);
+
+  function createPane(paneId) {
+    const el = document.createElement("div");
+    el.id = HOST_ID;
+    el.setAttribute("data-t3-metrics-hud", "true");
+    el.setAttribute("data-codex-metrics-hud", "true");
+    el.setAttribute("data-position", position);
+    el.setAttribute("data-pane-id", paneId);
+    const layout = document.createElement("style");
+    layout.textContent = LAYOUT_CSS;
+    el.appendChild(layout);
+    const root = el.attachShadow({ mode: "open" });
+    const css = document.createElement("style");
+    css.textContent = BAR_CSS;
+    const barEl = document.createElement("div");
+    barEl.className = "bar";
+    barEl.setAttribute("role", "status");
+    barEl.setAttribute("aria-live", "off");
+    barEl.setAttribute("aria-label", "T3 InfoBar 会话统计");
+    root.append(css, barEl);
+    return {
+      paneId,
+      host: el,
+      bar: barEl,
+      composer: null,
+      snapshot: null,
+      accountSnapshot: null,
+      receivedAt: 0,
+      lastRoute: null,
+      lastView: "",
+      cardsMetric: null,
+      mounted: false,
+    };
+  }
+
+  const primary = createPane("primary");
+  const extras = new Map();
+  const panesById = new Map([["primary", primary]]);
+  const managedHosts = new Set([primary.host]);
 
   function normalizeThreadId(raw) {
     if (typeof raw !== "string" || !raw) return null;
@@ -91,9 +107,9 @@
     return prefixed ? prefixed.toLowerCase() : null;
   }
 
-  function cardTooltipText() {
-    const count = resetCardCount();
-    return `重置卡:${count === null ? "—" : `${count}张`}${accountSnapshot?.sourceDescription ? `\n${accountSnapshot.sourceDescription}` : ""}`;
+  function cardTooltipText(pane, ctx) {
+    const count = resetCardCount(pane, ctx);
+    return `重置卡:${count === null ? "—" : `${count}张`}${pane.accountSnapshot?.sourceDescription ? `\n${pane.accountSnapshot.sourceDescription}` : ""}`;
   }
 
   function committedComposer(composer) {
@@ -139,10 +155,30 @@
     return emptyConversation ? { id: null, draft: true } : null;
   }
 
-  function getComposerSelection() {
+  function composerContext(composer) {
+    if (!composer) return null;
     try {
-      const activeEnvironmentId = getThreadContext().environmentId;
-      for (let cursor = committedComposer(findComposer()); cursor; cursor = cursor.parent) {
+      const key = Object.getOwnPropertyNames(composer).find(k => k.startsWith("__reactFiber$"));
+      let fiber = key && composer[key];
+      for (let depth = 0; fiber && depth < 160; depth++, fiber = fiber.return) {
+        let hook = fiber.memoizedState;
+        for (let i = 0; hook && i < 60; i++, hook = hook.next) {
+          const state = hook.memoizedState;
+          const id = state?.projection?.thread?.id;
+          const env = normalizeThreadId(state?.environmentId);
+          if (env && typeof id === "string" && id) {
+            return { environmentId: env, appThreadId: id, threadId: normalizeThreadId(id) };
+          }
+        }
+      }
+    } catch {}
+    return null;
+  }
+
+  function getComposerSelection(composer = findComposer(), paneCtx = null) {
+    try {
+      const activeEnvironmentId = (paneCtx ?? composerContext(composer) ?? getThreadContext()).environmentId;
+      for (let cursor = committedComposer(composer); cursor; cursor = cursor.parent) {
         const props = cursor.fiber.memoizedProps;
         const handle = props?.composerRef?.current;
         if (typeof handle?.getSendContext !== "function") continue;
@@ -232,12 +268,22 @@
   }
 
   function visible(node) {
-    if (!node || node === host || node.closest?.(`#${HOST_ID}`)) return false;
+    if (!node || managedHosts.has(node) || node.closest?.(`#${HOST_ID}`)) return false;
     if (node.closest?.('[hidden], [aria-hidden="true"]')) return false;
     const bounds = node.getBoundingClientRect();
     const computed = getComputedStyle(node);
     return bounds.width >= 180 && bounds.height > 0 && computed.display !== "none" &&
       computed.visibility !== "hidden" && bounds.bottom > 0 && bounds.top < innerHeight;
+  }
+
+  function findComposers() {
+    const found = [];
+    for (const node of document.querySelectorAll("[data-chat-composer-form]")) {
+      if (visible(node)) found.push(node);
+    }
+    if (found.length) return found;
+    const single = findComposer();
+    return single ? [single] : [];
   }
 
   function findComposer() {
@@ -270,36 +316,39 @@
     if (value >= 1000) return `${(value / 1000).toFixed(1)}k`;
     return String(Math.round(value));
   }
-  function resetWindows() {
-    const source = freshAccount() && Array.isArray(accountSnapshot.usageResets)
-      ? accountSnapshot.usageResets : [];
+  function resetWindows(pane, ctx) {
+    const source = freshAccount(pane, ctx) && Array.isArray(pane.accountSnapshot.usageResets)
+      ? pane.accountSnapshot.usageResets : [];
     return source.filter(w =>
       numeric(w.resetsAt) && w.resetsAt > 0 && w.resetsAt * 1000 <= 8640000000000000);
   }
-  function freshAccount() {
-    if ((accountSnapshot?.environmentId ?? null) !== (snapshot?.environmentId ?? null)) return false;
-    if (accountSnapshot?.threadId && accountSnapshot.threadId !== getThreadId()) return false;
-    if (accountSnapshot?.provider && accountSnapshot.provider !== snapshot?.provider) return false;
-    if (snapshot?.provider === "gemini" && accountSnapshot?.provider !== "gemini") return false;
-    if (snapshot?.providerInstanceId && accountSnapshot?.sourceInstanceId !== snapshot.providerInstanceId) return false;
-    if (accountSnapshot?.model && accountSnapshot.model !== snapshot?.model) return false;
-    const age = Date.now() - accountSnapshot?.observedAt;
-    return Number.isFinite(age) && age >= 0 && age <= (accountSnapshot?.cached ? 7 * 86400000 : ACCOUNT_EXPIRY_MS);
+  function freshAccount(pane, ctx) {
+    const account = pane.accountSnapshot;
+    const snap = pane.snapshot;
+    if ((account?.environmentId ?? null) !== (snap?.environmentId ?? null)) return false;
+    if (account?.threadId && account.threadId !== (ctx?.threadId ?? getThreadId())) return false;
+    if (account?.provider && account.provider !== snap?.provider) return false;
+    if (snap?.provider === "gemini" && account?.provider !== "gemini") return false;
+    if (snap?.providerInstanceId && account?.sourceInstanceId !== snap.providerInstanceId) return false;
+    if (account?.model && account.model !== snap?.model) return false;
+    const age = Date.now() - account?.observedAt;
+    return Number.isFinite(age) && age >= 0 && age <= (account?.cached ? 7 * 86400000 : ACCOUNT_EXPIRY_MS);
   }
-  function deadline(w) {
+  function deadline(pane, ctx, w) {
     const eligible = w.limitId === "codex" ||
       (w.limitId == null && (w.limitName == null || w.limitName === "codex"));
-    const cards = freshAccount() && eligible && Array.isArray(accountSnapshot.resetCards)
-      ? accountSnapshot.resetCards : [];
+    const cards = freshAccount(pane, ctx) && eligible && Array.isArray(pane.accountSnapshot.resetCards)
+      ? pane.accountSnapshot.resetCards : [];
     const expiresAt = cards.map(card => card.expiresAt).filter(value =>
       Number.isSafeInteger(value) && value * 1000 > Date.now() && value < w.resetsAt).sort((a, b) => a - b)[0];
     return { at: expiresAt ?? w.resetsAt, card: expiresAt !== undefined };
   }
-  function resetCardCount() {
-    if (!freshAccount() || !Number.isSafeInteger(accountSnapshot.resetCardCount) || accountSnapshot.resetCardCount < 0) return null;
-    const expired = (Array.isArray(accountSnapshot.resetCardExpiries) ? accountSnapshot.resetCardExpiries : [])
+  function resetCardCount(pane, ctx) {
+    const account = pane.accountSnapshot;
+    if (!freshAccount(pane, ctx) || !Number.isSafeInteger(account.resetCardCount) || account.resetCardCount < 0) return null;
+    const expired = (Array.isArray(account.resetCardExpiries) ? account.resetCardExpiries : [])
       .filter(at => Number.isSafeInteger(at) && at > 0 && at * 1000 <= Date.now()).length;
-    return Math.max(0, accountSnapshot.resetCardCount - expired);
+    return Math.max(0, account.resetCardCount - expired);
   }
   function resetCountdown(resetsAt) {
     const milliseconds = resetsAt * 1000 - Date.now();
@@ -317,22 +366,24 @@
     if (minutes % 60 === 0) return `${minutes / 60}小时窗口`;
     return `${minutes}分钟窗口`;
   }
-  function resetDisplay() {
-    const windows = resetWindows();
+  function resetDisplay(pane, ctx) {
+    const windows = resetWindows(pane, ctx);
     const multipleBuckets = new Set(windows.map(w => w.limitId)).size > 1;
     return windows.length ? windows.map(w => {
-      const selected = deadline(w);
+      const selected = deadline(pane, ctx, w);
       return `${multipleBuckets ? `${w.limitName || w.limitId || "用量"} ` : ""}${windows.length > 1 ? `${windowLabel(w)} ` : ""}${resetCountdown(selected.at)}:${selected.card}`;
     }).join(" / ") : "—";
   }
-  function resetMetric(stale = false) {
-    if (freshAccount() && accountSnapshot.usageState === "unsupported") {
-      metric("reset", "账户用量", "查看用量", accountSnapshot.sourceDescription);
+  function resetMetric(pane, ctx, stale = false) {
+    const account = pane.accountSnapshot;
+    const snap = pane.snapshot;
+    if (freshAccount(pane, ctx) && account.usageState === "unsupported") {
+      metric(pane, ctx, "reset", "账户用量", "查看用量", account.sourceDescription);
       return;
     }
-    const windows = stale ? [] : resetWindows();
+    const windows = stale ? [] : resetWindows(pane, ctx);
     if (!windows.length) {
-      metric("reset", "用量重置", "—", "");
+      metric(pane, ctx, "reset", "用量重置", "—", "");
       return;
     }
     const multipleBuckets = new Set(windows.map(w => w.limitId)).size > 1;
@@ -343,15 +394,15 @@
     for (const w of windows) {
       const bucket = w.limitName || w.limitId;
       const current = w.resetsAt * 1000 > Date.now();
-      const quotaFresh = snapshot?.provider !== "gemini" || Date.now() - accountSnapshot?.observedAt <= ACCOUNT_EXPIRY_MS ||
+      const quotaFresh = snap?.provider !== "gemini" || Date.now() - account?.observedAt <= ACCOUNT_EXPIRY_MS ||
         (numeric(w.restrictionUntil) && w.restrictionUntil * 1000 > Date.now());
       const remaining = current && quotaFresh && numeric(w.usedPercent)
         ? Math.max(0, Math.min(100, 100 - w.usedPercent)) : null;
-      const selected = deadline(w);
-      const sourceBadge = accountSnapshot?.sourceBadge ? `${accountSnapshot.sourceBadge} ` : "";
-      const value = snapshot?.provider === "gemini" ? resetCountdown(selected.at)
+      const selected = deadline(pane, ctx, w);
+      const sourceBadge = account?.sourceBadge ? `${account.sourceBadge} ` : "";
+      const value = snap?.provider === "gemini" ? resetCountdown(selected.at)
         : `${sourceBadge}${multipleBuckets ? `${bucket || "用量"} ` : ""}${windows.length > 1 ? `${windowLabel(w)} ` : ""}${resetCountdown(selected.at)}`;
-      metric("reset", selected.card ? "重置卡到期" : "用量重置", value,
+      metric(pane, ctx, "reset", selected.card ? "重置卡到期" : "用量重置", value,
         selected.card ? `${clock.format(selected.at * 1000)}（北京时间）` : resetCountdown(selected.at),
         remaining, selected.card);
     }
@@ -365,14 +416,15 @@
     cards: ["M7 3h12a2 2 0 0 1 2 2v12", "M5 7h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z", "M7 12h6M7 16h3"],
     tier: ["M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3Z"],
   };
-  function metric(iconName, label, value, tooltip, remainingPercent = null, card = false) {
-    if (iconName === "cards" && cardsMetric) {
-      const text = cardTooltipText();
-      if (cardsMetric.title !== text) {
-        cardsMetric.title = text;
-        cardsMetric.setAttribute("aria-label", text);
+  function metric(pane, ctx, iconName, label, value, tooltip, remainingPercent = null, card = false) {
+    const account = pane.accountSnapshot;
+    if (iconName === "cards" && pane.cardsMetric) {
+      const text = cardTooltipText(pane, ctx);
+      if (pane.cardsMetric.title !== text) {
+        pane.cardsMetric.title = text;
+        pane.cardsMetric.setAttribute("aria-label", text);
       }
-      if (cardsMetric.children[1].textContent !== value) cardsMetric.children[1].textContent = value;
+      if (pane.cardsMetric.children[1].textContent !== value) pane.cardsMetric.children[1].textContent = value;
       return;
     }
     const item = document.createElement("span");
@@ -385,7 +437,7 @@
       budget: "剩余压缩余量",
       tier: "模型与思考档位",
     };
-    item.title = iconName === "reset" && freshAccount() && accountSnapshot.usageState === "unsupported"
+    item.title = iconName === "reset" && freshAccount(pane, ctx) && account.usageState === "unsupported"
       ? `查看账户用量\n${tooltip || ""}`
       : iconName === "reset"
       ? card ? tooltip
@@ -393,7 +445,7 @@
       : iconName === "tier" && tooltip
         ? tooltip
         : `${hoverNames[iconName] ?? label}：${value}`;
-    if (iconName === "cards") item.title = cardTooltipText();
+    if (iconName === "cards") item.title = cardTooltipText(pane, ctx);
     item.setAttribute("role", "group");
     const quotaLabel = iconName === "reset" ? `；${remainingPercent !== null ? `剩余 ${Math.round(remainingPercent * 10) / 10}%` : "剩余额度未知"}` : "";
     item.setAttribute("aria-label", `${label}：${value}${quotaLabel}`);
@@ -428,14 +480,14 @@
         icon.appendChild(path);
       }
     }
-    const usageLink = iconName === "reset" && freshAccount() &&
-      accountSnapshot.usageState === "unsupported" &&
-      accountSnapshot.usageUrl === "https://chatgpt.com/#settings/Usage";
+    const usageLink = iconName === "reset" && freshAccount(pane, ctx) &&
+      account.usageState === "unsupported" &&
+      account.usageUrl === "https://chatgpt.com/#settings/Usage";
     const number = document.createElement(usageLink ? "a" : "span");
     number.className = "value";
     number.textContent = value;
     if (usageLink) {
-      number.setAttribute("href", accountSnapshot.usageUrl);
+      number.setAttribute("href", account.usageUrl);
       number.setAttribute("target", "_blank");
       number.setAttribute("rel", "noopener noreferrer");
       number.style.textDecoration = "underline";
@@ -467,54 +519,105 @@
       item.appendChild(badge);
     }
     if (iconName === "cards") {
-      cardsMetric = item;
-      item.setAttribute("aria-label", cardTooltipText());
+      pane.cardsMetric = item;
+      item.setAttribute("aria-label", cardTooltipText(pane, ctx));
     }
-    if (cardsMetric?.parentElement === bar) cardsMetric.before(item);
-    else bar.appendChild(item);
+    if (pane.cardsMetric?.parentElement === pane.bar) pane.cardsMetric.before(item);
+    else pane.bar.appendChild(item);
   }
 
-  function render(stale, cached = false) {
-    const expiredGeminiQuota = snapshot?.provider === "gemini" && Date.now() - accountSnapshot?.observedAt > ACCOUNT_EXPIRY_MS;
-    const view = JSON.stringify([snapshot, stale, cached, freshAccount() ? accountSnapshot : null, expiredGeminiQuota, resetDisplay(), resetCardCount()]);
-    if (view === lastView) return;
-    lastView = view;
-    const isGemini = snapshot?.provider === "gemini" || Boolean(snapshot?.modelBadge);
-    if (isGemini && cardsMetric) {
-      cardsMetric.remove();
-      cardsMetric = null;
+  function renderPane(pane, ctx, stale, cached = false) {
+    const snap = pane.snapshot;
+    const account = pane.accountSnapshot;
+    const expiredGeminiQuota = snap?.provider === "gemini" && Date.now() - account?.observedAt > ACCOUNT_EXPIRY_MS;
+    const view = JSON.stringify([snap, stale, cached, freshAccount(pane, ctx) ? account : null, expiredGeminiQuota, resetDisplay(pane, ctx), resetCardCount(pane, ctx)]);
+    if (view === pane.lastView) return;
+    pane.lastView = view;
+    const isGemini = snap?.provider === "gemini" || Boolean(snap?.modelBadge);
+    if (isGemini && pane.cardsMetric) {
+      pane.cardsMetric.remove();
+      pane.cardsMetric = null;
     }
-    for (const item of Array.from(bar.children)) if (item !== cardsMetric) item.remove();
-    bar.title = "";
-    const values = stale || snapshot?.status !== "ok" ? {} : snapshot;
-    metric("speed", "平均输出", numeric(values.averageOutputTps) ? `${values.averageOutputTps.toFixed(1)} tok/s` : "—",
+    for (const item of Array.from(pane.bar.children)) if (item !== pane.cardsMetric) item.remove();
+    pane.bar.title = "";
+    const values = stale || snap?.status !== "ok" ? {} : snap;
+    metric(pane, ctx, "speed", "平均输出", numeric(values.averageOutputTps) ? `${values.averageOutputTps.toFixed(1)} tok/s` : "—",
       "输出 token ÷ 回合耗时，包含等待与工具执行；不代表模型实时生成速度。");
     const ratio = values.lastCacheRatio;
-    metric("cache", "缓存", numeric(ratio) && ratio <= 1 ? `${(ratio * 100).toFixed(1)}%` : "—",
+    metric(pane, ctx, "cache", "缓存", numeric(ratio) && ratio <= 1 ? `${(ratio * 100).toFixed(1)}%` : "—",
       "最近一次用量记录的缓存输入 token ÷ 总输入 token。");
-    const compaction = stale ? {} : snapshot ?? {};
+    const compaction = stale ? {} : snap ?? {};
     const partialHistory = (compaction.compactionHistoryComplete ?? compaction.historyComplete) === false;
     const count = compaction.compactionCount;
     const compactCount = numeric(count) ? `${partialHistory && count > 0 ? "≥" : ""}${Math.round(count)}次` : "—";
-    metric("compact", "压缩次数", compactCount,
+    metric(pane, ctx, "compact", "压缩次数", compactCount,
       "按手动和自动压缩的完成记录去重。0 次表示可读日志里没有完成记录。≥ 表示已确认的最少次数。— 表示无可用数据。");
-    metric("context", "上下文余量", numeric(values.contextRemainingTokens) ? `${tokens(values.contextRemainingTokens)} tok` : "—",
+    metric(pane, ctx, "context", "上下文余量", numeric(values.contextRemainingTokens) ? `${tokens(values.contextRemainingTokens)} tok` : "—",
       `最近记录的上下文占用 ${tokens(values.contextUsedTokens)} / ${tokens(values.contextWindowTokens)} tok；上下文上限不等于压缩阈值。`);
     const reference = values.compactReference;
     const estimated = reference?.kind === "calibrated-compaction-estimate" && numeric(reference.remainingPercent);
     const budgetTooltip = reference?.source === "gemini-800k-threshold"
       ? "按 Gemini 1M 窗口的 800k (80%) 自动压缩阈值估算的剩余空间。"
       : "按配置、近期压缩记录及请求增长余量校准的估计。";
-    metric("budget", "剩余压缩余量", estimated ? `≈${Math.floor(reference.remainingPercent)}%` : "—", budgetTooltip);
-    resetMetric(stale);
+    metric(pane, ctx, "budget", "剩余压缩余量", estimated ? `≈${Math.floor(reference.remainingPercent)}%` : "—", budgetTooltip);
+    resetMetric(pane, ctx, stale);
     if (isGemini) {
-      const badgeValue = values.modelBadge || snapshot?.modelBadge || "Gemini";
-      const rawModel = values.model || snapshot?.model;
-      metric("tier", "模型与思考档位", badgeValue, `模型与思考档位：${badgeValue}${rawModel ? `（${rawModel}）` : ""}`);
+      const badgeValue = values.modelBadge || snap?.modelBadge || "Gemini";
+      const rawModel = values.model || snap?.model;
+      metric(pane, ctx, "tier", "模型与思考档位", badgeValue, `模型与思考档位：${badgeValue}${rawModel ? `（${rawModel}）` : ""}`);
     } else {
-      const cards = resetCardCount();
-      metric("cards", "可用重置卡", cards === null ? "—" : `${cards}张`, `${accountSnapshot?.sourceDescription || ""}\n当前账户尚未过期的可用 Codex 重置卡数量。`);
+      const cards = resetCardCount(pane, ctx);
+      metric(pane, ctx, "cards", "可用重置卡", cards === null ? "—" : `${cards}张`, `${account?.sourceDescription || ""}\n当前账户尚未过期的可用 Codex 重置卡数量。`);
     }
+  }
+
+  function paneContext(pane, composer) {
+    if (pane === primary) return composerContext(composer) ?? getThreadContext();
+    return composerContext(composer) ?? { environmentId: null, appThreadId: null, threadId: null };
+  }
+
+  function syncPane(pane, composer) {
+    pane.composer = composer;
+    const ctx = paneContext(pane, composer);
+    const threadId = ctx.threadId;
+    const key = sessionKey(ctx);
+    const draft = !threadId && isNewConversation(composer);
+    if (key !== pane.lastRoute) {
+      const cached = snapshots.get(key);
+      pane.snapshot = cached?.snapshot ?? (threadId ? { threadId, status: "unavailable" } : null);
+      pane.receivedAt = cached?.receivedAt ?? Date.now();
+      pane.lastRoute = key;
+    }
+    if (draft && !pane.snapshot) {
+      pane.snapshot = { threadId: null, status: "unavailable", draft: true };
+      pane.receivedAt = Date.now();
+    }
+    if (!threadId && !draft) {
+      pane.host.remove();
+      pane.mounted = false;
+      return;
+    }
+    if (!composer?.parentElement) {
+      if (document.hidden && pane.host.isConnected) return;
+      pane.host.remove();
+      pane.mounted = false;
+      return;
+    }
+    pane.host.style.position = "relative";
+    pane.host.style.order = position === "inside" ? "999" : "";
+    pane.host.style.margin = position === "inside" ? "2px 12px 10px" : "6px 0";
+    pane.host.style.maxWidth = position === "inside" ? "calc(100% - 24px)" : "100%";
+    pane.host.style.alignSelf = "stretch";
+    if (position === "inside") {
+      if (pane.host.parentElement !== composer) composer.appendChild(pane.host);
+    } else if (position === "below") {
+      if (pane.host.previousElementSibling !== composer) composer.after(pane.host);
+    } else if (pane.host.nextElementSibling !== composer) {
+      composer.before(pane.host);
+    }
+    pane.mounted = true;
+    const old = Date.now() - pane.receivedAt > EXPIRY_MS;
+    renderPane(pane, ctx, old && Date.now() - collectorAt > EXPIRY_MS, old && Date.now() - collectorAt <= EXPIRY_MS);
   }
 
   function refresh() {
@@ -523,50 +626,30 @@
       api.remove();
       return;
     }
+    const composers = findComposers();
+    const extraComposers = new Set(composers.slice(1));
+    for (const [comp, pane] of extras) {
+      if (!extraComposers.has(comp)) {
+        pane.host.remove();
+        managedHosts.delete(pane.host);
+        panesById.delete(pane.paneId);
+        extras.delete(comp);
+      }
+    }
+    for (const comp of extraComposers) {
+      if (!extras.has(comp)) {
+        const pane = createPane(`pane-${nextPaneNumber++}`);
+        extras.set(comp, pane);
+        panesById.set(pane.paneId, pane);
+        managedHosts.add(pane.host);
+      }
+    }
     // An earlier injection can leave a host behind after its API is lost.
     for (const existing of document.querySelectorAll(HOST_SELECTOR)) {
-      if (existing !== host) existing.remove();
+      if (!managedHosts.has(existing)) existing.remove();
     }
-    const threadId = getThreadId();
-    const key = sessionKey();
-    const composer = findComposer();
-    const draft = !threadId && isNewConversation(composer);
-    if (key !== lastRoute) {
-      const cached = snapshots.get(key);
-      snapshot = cached?.snapshot ?? (threadId ? { threadId, status: "unavailable" } : null);
-      receivedAt = cached?.receivedAt ?? Date.now();
-      lastRoute = key;
-    }
-    if (draft && !snapshot) {
-      snapshot = { threadId: null, status: "unavailable", draft: true };
-      receivedAt = Date.now();
-    }
-    if (!threadId && !draft) {
-      host.remove();
-      mounted = false;
-      return;
-    }
-    if (!composer?.parentElement) {
-      if (document.hidden && host.isConnected) return;
-      host.remove();
-      mounted = false;
-      return;
-    }
-    host.style.position = "relative";
-    host.style.order = position === "inside" ? "999" : "";
-    host.style.margin = position === "inside" ? "2px 12px 10px" : "6px 0";
-    host.style.maxWidth = position === "inside" ? "calc(100% - 24px)" : "100%";
-    host.style.alignSelf = "stretch";
-    if (position === "inside") {
-      if (host.parentElement !== composer) composer.appendChild(host);
-    } else if (position === "below") {
-      if (host.previousElementSibling !== composer) composer.after(host);
-    } else if (host.nextElementSibling !== composer) {
-      composer.before(host);
-    }
-    mounted = true;
-    const old = Date.now() - receivedAt > EXPIRY_MS;
-    render(old && Date.now() - collectorAt > EXPIRY_MS, old && Date.now() - collectorAt <= EXPIRY_MS);
+    syncPane(primary, composers[0] ?? null);
+    for (const [comp, pane] of extras) syncPane(pane, comp);
   }
 
   const timer = setInterval(refresh, 500);
@@ -596,6 +679,19 @@
     getThreadContext,
     getComposerSelection,
     normalizeThreadId,
+    getPanes() {
+      refresh();
+      const composers = findComposers();
+      const primaryCtx = paneContext(primary, composers[0] ?? null);
+      const list = [{ paneId: "primary", context: primaryCtx, selection: getComposerSelection(composers[0] ?? null, primaryCtx) }];
+      for (const comp of composers.slice(1)) {
+        const pane = extras.get(comp);
+        if (!pane) continue;
+        const ctx = paneContext(pane, comp);
+        list.push({ paneId: pane.paneId, context: ctx, selection: getComposerSelection(comp, ctx) });
+      }
+      return list;
+    },
     primeSnapshots(entries) {
       if (removed || !Array.isArray(entries)) return false;
       collectorAt = Date.now();
@@ -606,59 +702,76 @@
         if ((snapshots.get(key)?.receivedAt ?? -1) > entry.receivedAt) continue;
         snapshots.delete(key);
         snapshots.set(key, { snapshot: { ...entry.snapshot, threadId: id }, receivedAt: entry.receivedAt });
-        if (key === sessionKey()) { snapshot = { ...entry.snapshot, threadId: id }; receivedAt = entry.receivedAt; }
+        for (const pane of panesById.values()) {
+          if (key === sessionKey(paneContext(pane, pane.composer))) {
+            pane.snapshot = { ...entry.snapshot, threadId: id };
+            pane.receivedAt = entry.receivedAt;
+          }
+        }
       }
       while (snapshots.size > 64) snapshots.delete(snapshots.keys().next().value);
       refresh();
       return true;
     },
-    updateAccount(value) {
+    updatePaneAccount(paneId, value) {
       if (removed) return false;
-      accountSnapshot = value && numeric(value.observedAt) ? value : null;
+      const pane = panesById.get(paneId);
+      if (!pane) return false;
+      pane.accountSnapshot = value && numeric(value.observedAt) ? value : null;
       refresh();
       return true;
     },
-    update(value) {
+    updateAccount(value) {
+      return api.updatePaneAccount("primary", value);
+    },
+    updatePane(paneId, value) {
       if (removed) return false;
-      if (!value || typeof value !== "object") return false;
+      const pane = panesById.get(paneId);
+      if (!pane || !value || typeof value !== "object") return false;
       const incomingId = normalizeThreadId(value.threadId);
-      const currentId = getThreadId();
-      if ((value.environmentId ?? null) !== (getThreadContext().environmentId ?? null)) return false;
+      const ctx = paneContext(pane, pane.composer ?? (pane === primary ? findComposer() : null));
+      const currentId = ctx.threadId;
+      if ((value.environmentId ?? null) !== (ctx.environmentId ?? null)) return false;
       if ((incomingId && incomingId !== currentId) || (value.draft && currentId)) {
         refresh();
         return false;
       }
       const effectiveId = incomingId || currentId;
-      snapshot = { ...value, threadId: effectiveId };
-      receivedAt = Date.now();
-      collectorAt = receivedAt;
+      pane.snapshot = { ...value, threadId: effectiveId };
+      pane.receivedAt = Date.now();
+      collectorAt = pane.receivedAt;
       if (effectiveId) {
-        const key = sessionKey(snapshot);
+        const key = sessionKey(pane.snapshot);
         snapshots.delete(key);
-        snapshots.set(key, { snapshot, receivedAt });
+        snapshots.set(key, { snapshot: pane.snapshot, receivedAt: pane.receivedAt });
         if (snapshots.size > 64) snapshots.delete(snapshots.keys().next().value);
       }
       refresh();
-      return mounted;
+      return pane.mounted;
+    },
+    update(value) {
+      return api.updatePane("primary", value);
     },
     setPosition(value) {
       if (!["above", "inside", "below"].includes(value)) return false;
       position = value;
-      host.setAttribute("data-position", position);
+      for (const pane of panesById.values()) pane.host.setAttribute("data-position", position);
       refresh();
       return true;
     },
     getStatus() {
+      const ctx = paneContext(primary, primary.composer ?? findComposer());
       return {
-        mounted,
-        threadId: getThreadId(),
-        environmentId: getThreadContext().environmentId,
-        provider: snapshot?.provider ?? (snapshot?.modelBadge ? "gemini" : "codex"),
+        mounted: primary.mounted,
+        paneCount: panesById.size,
+        threadId: ctx.threadId,
+        environmentId: ctx.environmentId,
+        provider: primary.snapshot?.provider ?? (primary.snapshot?.modelBadge ? "gemini" : "codex"),
         position,
-        stale: Boolean(snapshot && Date.now() - receivedAt > EXPIRY_MS),
+        stale: Boolean(primary.snapshot && Date.now() - primary.receivedAt > EXPIRY_MS),
         removed,
         instanceId,
-        newConversation: Boolean(snapshot?.draft),
+        newConversation: Boolean(primary.snapshot?.draft),
       };
     },
     remove() {
@@ -670,10 +783,15 @@
       window.removeEventListener("popstate", refresh);
       window.removeEventListener("hashchange", refresh);
       window.removeEventListener("focus", refresh);
-      host.remove();
-      snapshot = null;
-      accountSnapshot = null;
-      mounted = false;
+      for (const pane of panesById.values()) {
+        pane.host.remove();
+        pane.snapshot = null;
+        pane.accountSnapshot = null;
+        pane.mounted = false;
+      }
+      extras.clear();
+      panesById.clear();
+      managedHosts.clear();
       if (window[LEGACY_KEY] === api) delete window[LEGACY_KEY];
       if (window[KEY] === api) {
         delete window[KEY];
