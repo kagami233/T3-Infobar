@@ -99,3 +99,48 @@ test("uses completed Gemini checkpoints and refreshes when only the full log cha
   assert.equal(broken.compactionHistoryComplete, false);
   assert.equal(formatMetricsForTheme(broken).compact, "≥1次");
 });
+
+test("incrementally tails growing Codex rollouts across partial trailing writes, UTF-8 boundaries, and rewrites", async t => {
+  const home = await folder(t);
+  const dir = path.join(home, "sessions/2026/12/03");
+  await fs.mkdir(dir, { recursive: true });
+  const file = path.join(dir, `rollout-tail-${id}.jsonl`);
+  const reader = new RolloutReader({ codexHome: home });
+  const meta = { type: "session_meta", timestamp: at, payload: { id } };
+  const usage = total => ({ type: "token_usage_record", timestamp: at, payload: { usage: { total_tokens: total } } });
+  const compact = cid => ({ type: "compacted", timestamp: at, payload: { compaction_id: cid, window_number: 1, note: "压缩记录🚀" } });
+
+  // Initial write with a trailing partial record (no newline yet); trailing partial writes
+  // stay uncommitted so once finished on the next append, history remains complete.
+  const partialLine = JSON.stringify(usage(1500));
+  const half = Math.floor(partialLine.length / 2);
+  await fs.writeFile(file, jsonl([meta, usage(1000)]) + partialLine.slice(0, half));
+  const first = await reader.snapshot(id);
+  assert.equal(first.contextUsedTokens, 1000);
+  assert.equal(first.historyComplete, true);
+
+  // Complete the partial line and append a multi-byte UTF-8 compaction + oversized non-telemetry record.
+  await fs.appendFile(file, partialLine.slice(half) + "\n" + jsonl([
+    compact("c-1"),
+    { type: "response_item", timestamp: at, payload: { type: "function_call_output", output: "中".repeat(600_000) } },
+    usage(2400),
+  ]));
+  const second = await reader.snapshot(id);
+  assert.equal(second.contextUsedTokens, 2400);
+  assert.equal(second.compactionCount, 1);
+  assert.equal(second.historyComplete, true);
+  assert.equal(second.compactionHistoryComplete, true);
+
+  await fs.appendFile(file, jsonl([compact("c-2"), usage(2700)]));
+  const stat = await fs.stat(file);
+  const parallel = await Promise.all([reader.segmentText(file, stat, id), reader.segmentText(file, stat, id)]);
+  assert.equal(parallel[0], parallel[1]);
+  assert.equal(parallel[0].split("c-2").length, 2);
+
+  // Truncate/rewrite the rollout from scratch and confirm incremental state resets cleanly.
+  await fs.writeFile(file, jsonl([meta, compact("c-a"), compact("c-b"), usage(500)]));
+  const rewritten = await reader.snapshot(id);
+  assert.equal(rewritten.contextUsedTokens, 500);
+  assert.equal(rewritten.compactionCount, 2);
+  assert.equal(rewritten.historyComplete, true);
+});

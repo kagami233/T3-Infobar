@@ -7,7 +7,7 @@ import path from "node:path";
 
 const exec = promisify(execFile);
 const hash = text => createHash("sha256").update(text).digest("hex");
-const ID = /^(?:gemini(?:-(?:argon|carbon|neon|hydrogen))?|3p)-(?:5h|weekly)$/;
+const ID = /^(?:gemini(?:-(?:argon|carbon|neon|hydrogen|helium))?|3p)-(?:5h|weekly)$/;
 const RENEWAL_WINDOW_MS = 5 * 60_000;
 const URGENT_WINDOW_MS = 60_000;
 const RENEWAL_RETRY_MS = 60_000;
@@ -30,11 +30,39 @@ export function parseQuotaSummary(summary) {
 async function keychainCredential() {
   if (process.platform !== "darwin") throw new Error("macOS keychain is unavailable");
   let { stdout } = await exec("/usr/bin/security", ["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"],
-    { encoding: "utf8", timeout: 5000, maxBuffer: 32768 });
+    { encoding: "utf8", timeout: 3000, maxBuffer: 32768 });
   stdout = stdout.trim();
   if (stdout.startsWith("go-keyring-base64:")) stdout = Buffer.from(stdout.slice(18), "base64").toString("utf8");
   else if (stdout.startsWith("go-keyring-encoded:")) stdout = Buffer.from(stdout.slice(19), "hex").toString("utf8");
   return JSON.parse(stdout);
+}
+
+export async function readFreshAntigravityCredential(t3Home, { readKeychain = keychainCredential } = {}) {
+  let best = null;
+  let bestExpiry = -Infinity;
+  const consider = cand => {
+    const exp = Date.parse(cand?.token?.expiry);
+    if (typeof cand?.token?.access_token === "string" && Number.isFinite(exp) && exp > bestExpiry) {
+      best = cand;
+      bestExpiry = exp;
+    }
+  };
+  try { consider(await readKeychain()); } catch {}
+  if (t3Home) {
+    try {
+      const root = path.join(t3Home, "userdata", "providers", "antigravity");
+      const dirs = await fs.readdir(root, { withFileTypes: true });
+      for (const dir of dirs) {
+        if (!dir.isDirectory()) continue;
+        try {
+          const raw = (await fs.readFile(path.join(root, dir.name, "antigravity-acp", "antigravity-oauth-token"), "utf8")).trim();
+          consider(JSON.parse(raw));
+        } catch {}
+      }
+    } catch {}
+  }
+  if (!best) throw new Error("Sign-in unavailable");
+  return best;
 }
 
 async function renewKeychainCredential(t3Home) {
@@ -60,11 +88,11 @@ async function windowsCredentialExpiry() {
 // Credentials stay on the device. Native quota is returned only for the
 // Google account pinned by the explicit shared-account mapping.
 export class GeminiQuotaReader {
-  constructor({ now = Date.now, request = fetch, readCredential = keychainCredential,
-    renewCredential = renewKeychainCredential, requestTimeoutMs = 8000,
-    readExpiry = process.platform === "win32" && readCredential === keychainCredential
+  constructor({ now = Date.now, request = fetch, readCredential = readFreshAntigravityCredential,
+    renewCredential = renewKeychainCredential, requestTimeoutMs = 5000,
+    readExpiry = process.platform === "win32" && readCredential === readFreshAntigravityCredential
       ? windowsCredentialExpiry
-      : async () => Date.parse((await readCredential())?.token?.expiry) } = {}) {
+      : async t3Home => Date.parse((await readCredential(t3Home))?.token?.expiry) } = {}) {
     this.now = now; this.request = request; this.readCredential = readCredential;
     this.readExpiry = readExpiry;
     this.requestTimeoutMs = requestTimeoutMs;
@@ -79,7 +107,7 @@ export class GeminiQuotaReader {
     const now = this.now();
     if (now >= this.nextLoginCheck) {
       this.nextLoginCheck = now + 60_000;
-      try { this.loginExpiry = await this.readExpiry(); }
+      try { this.loginExpiry = await this.readExpiry(t3Home); }
       catch { this.loginExpiry = NaN; }
     }
     await this.renewIfDue(t3Home, this.loginExpiry);
@@ -96,7 +124,7 @@ export class GeminiQuotaReader {
     this.renewalPending = true;
     try {
       await this.renewCredential(t3Home);
-      const renewedExpiry = await this.readExpiry();
+      const renewedExpiry = await this.readExpiry(t3Home);
       // The CLI can exit successfully and keep a token it still considers valid.
       if (renewedExpiry > expiresAt) {
         this.loginExpiry = renewedExpiry;
@@ -125,7 +153,7 @@ export class GeminiQuotaReader {
     this.cache.set(key, state);
     if (this.cache.size > 16) this.cache.delete(this.cache.keys().next().value);
     try {
-      const credential = await this.readCredential();
+      const credential = await this.readCredential(t3Home);
       const token = credential?.token;
       const expiry = Date.parse(token?.expiry);
       if (typeof token?.access_token !== "string" || !Number.isFinite(expiry)) throw new Error("Sign-in unavailable");

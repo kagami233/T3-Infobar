@@ -104,3 +104,9 @@ zsh src/launch-macos.sh
 # 手动启动采集器（未安装 LaunchAgent 时）
 node src/cli.mjs attach --port 9342 --position inside
 ```
+
+### 原生主题持续刷新（可选）
+
+使用 Node.js 22.17+ 运行 `node native/native-watch.mjs --once` 可生成一次当前本机的主题。去掉 `--once` 后每两秒刷新，适合由支持异常重启的进程管理器托管。请勿同时启动两个写入同一主题的服务。刷新会替换 `$T3CODE_HOME/userdata/themes/codex-infobar.json`（默认目录为 `~/.t3`），请先备份自定义主题。可将额外的本机样式放在仓库根目录的 `sidebar-colors.css`。
+
+原生模式从本机 T3 数据库和提供商缓存读取数据。侧边栏搜索时通过主窗口最近的消息定位会话，分屏独立匹配。主题长度有限，优先显示最近访问的会话。Gemini 缓存缺失时，macOS 可同时指定 `T3_GEMINI_INSTANCE` 和 `T3_GEMINI_FINGERPRINT`（与共享配额配置相同的 Google 账户指纹）启用本机配额查询，身份校验失败时不显示该配额。
