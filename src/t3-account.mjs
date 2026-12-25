@@ -37,7 +37,7 @@ export function selectT3Account(providers, context, now = Date.now()) {
   const baseModel = value => typeof value === "string"
     ? value.toLowerCase().replace(/-(?:xhigh|high|medium|low|ultra|ultrathink|max)$/, "") : "";
   const model = baseModel(context.model);
-  const family = /^gemini-(?:\d+(?:\.\d+)?-)?(argon|carbon|neon|hydrogen)$/.exec(model)?.[1];
+  const family = /^gemini-(?:\d+(?:\.\d+)?-)?(argon|carbon|neon|hydrogen|helium)$/.exec(model)?.[1];
   const scopedGemini = family && limits.windows?.some(w => new RegExp(`^gemini-${family}-(?:5h|weekly)$`).test(w.id));
   const matchesModel = w => {
     if (Array.isArray(w.modelIds) && w.modelIds.length) {

@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { GeminiQuotaReader, parseQuotaSummary } from "../src/gemini-quota.mjs";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { GeminiQuotaReader, parseQuotaSummary, readFreshAntigravityCredential } from "../src/gemini-quota.mjs";
 import { mergeRemoteMetrics, nativeQuotaAccount } from "../src/remote-metrics.mjs";
 
 const now = Date.parse("2026-11-25T16:49:52Z");
@@ -212,4 +215,20 @@ test("stalled quota response body times out and aborts instead of hanging", asyn
   });
   assert.equal(await reader.read(source), null);
   assert.equal(aborted, true);
+});
+
+test("readFreshAntigravityCredential falls back to fresher T3 antigravity-oauth-token when keychain lags", async t => {
+  const t3Home = await fs.mkdtemp(path.join(os.tmpdir(), "t3-cred-"));
+  t.after(() => fs.rm(t3Home, { recursive: true, force: true }));
+  const acpDir = path.join(t3Home, "userdata", "providers", "antigravity", "profile-a", "antigravity-acp");
+  await fs.mkdir(acpDir, { recursive: true });
+  const freshExpiry = new Date(now + 3600000).toISOString();
+  await fs.writeFile(path.join(acpDir, "antigravity-oauth-token"), JSON.stringify({
+    token: { access_token: "fresh-acp-token", expiry: freshExpiry },
+  }));
+  const cred = await readFreshAntigravityCredential(t3Home, {
+    readKeychain: async () => ({ token: { access_token: "stale-keychain-token", expiry: new Date(now - 60000).toISOString() } }),
+  });
+  assert.equal(cred.token.access_token, "fresh-acp-token");
+  assert.equal(cred.token.expiry, freshExpiry);
 });

@@ -27,7 +27,7 @@ export function mergeRemoteMetrics(base, document, now = Date.now()) {
   if (entry.model === base.model && Number.isFinite(checkedAt) && checkedAt <= now && now - checkedAt <= 90000 &&
       Array.isArray(quota.windows) && quota.windows.length <= 32) {
     value.nativeQuota = { checkedAt: new Date(checkedAt).toISOString(), windows: quota.windows.filter(w =>
-      typeof w.id === "string" && /^(?:gemini(?:-(?:argon|carbon|neon|hydrogen))?|3p)-(?:5h|weekly)$/.test(w.id) &&
+      typeof w.id === "string" && /^(?:gemini(?:-(?:argon|carbon|neon|hydrogen|helium))?|3p)-(?:5h|weekly)$/.test(w.id) &&
       numeric(w.usedPercent) && w.usedPercent <= 100 && Number.isFinite(Date.parse(w.resetsAt))).map(w => ({
         id: w.id, kind: w.kind === "weekly" ? "weekly" : "session", usedPercent: w.usedPercent,
         resetsAt: new Date(w.resetsAt).toISOString(), windowDurationMins: w.kind === "weekly" ? 10080 : 300,

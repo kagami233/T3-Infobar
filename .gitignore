@@ -13,3 +13,4 @@ watcher-lock.json
 *.app/
 .env
 .env.*
+/sidebar-colors.css

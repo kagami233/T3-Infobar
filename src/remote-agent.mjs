@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import { createReadStream } from "node:fs";
+import { createReadStream, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -162,7 +162,12 @@ export async function collectDocument(config, now = Date.now(), { quotaReader = 
 
 export async function runAgent(configPath, { once = false, snapshotFile = "snapshots.json",
   cycleTimeoutMs = 45000, collect = collectDocument,
-  onStall = () => { console.error(`[${new Date().toISOString()}] InfoBar collector cycle stalled; exiting for restart.`); process.exit(1); } } = {}) {
+  onStall = () => {
+    try { writeSync(2, `[${new Date().toISOString()}] InfoBar collector cycle stalled; terminating for restart.\n`); } catch {}
+    // Bypass libuv threadpool teardown (uv_thread_join can deadlock inside process.exit).
+    try { process.kill(process.pid, "SIGKILL"); } catch {}
+    process.exit(1);
+  } } = {}) {
   if (typeof snapshotFile !== "string" || snapshotFile.length > 100 || !/^[a-zA-Z0-9_.-]+\.json$/.test(snapshotFile)) throw new Error("Invalid snapshot filename");
   let stopping = false;
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { stopping = true; });
