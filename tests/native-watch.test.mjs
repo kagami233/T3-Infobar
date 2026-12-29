@@ -103,3 +103,56 @@ test('Chromium resolves Astra metrics in search without leaking side-pane messag
     ['--headless','--user-data-dir=' + folder, '--dump-dom', file], { timeout: 15000 });
   assert.ok(stdout.includes('<pre>main,side,none,side</pre>'), stdout.match(/<pre>.*?<\/pre>/)?.[0]);
 });
+
+test('native remote reader isolates identical thread IDs and rejects a different host', async () => {
+  const { remotePane } = await import('../native/remote.mjs');
+  const local = '11111111-1111-4111-8111-111111111111';
+  const remote = '22222222-2222-4222-8222-222222222222';
+  const key = remote + ':' + threadId;
+  const deps = {
+    runtime: async () => ({ localEnvironmentId: local, projection: { environmentId: remote, threadId },
+      snapshot: { ...snapshots[0], averageOutputTps: null } }),
+    reader: { read: async (_, data) => ({ ...data, averageOutputTps: 72.4 }) },
+    readAccount: async () => null,
+  };
+  assert.equal(await remotePane({},key,remote,deps), null);
+  assert.equal(await remotePane({},key,'33333333-3333-4333-8333-333333333333',deps), null);
+  const pane = await remotePane({},key,local,deps);
+  assert.equal(pane.averageOutputTps,72.4);
+  const { css } = buildLiveTheme({ providers, snapshots: [pane, { ...snapshots[0], environmentId: local }] });
+  for (const id of [local,remote]) {
+    assert.ok(css.includes(`[data-thread-item="${id}:${threadId}"]`));
+    assert.ok(css.includes(`[data-side-chat-pane="${id}:${threadId}"]`));
+    assert.ok(css.includes(`[data-side-chat-pane="${threadId}"][data-infobar-env="${id}"]`));
+  }
+  assert.ok(!css.includes(`[data-thread-item*="${threadId}"]`));
+});
+
+test('opt-in discovery checks the remote Mac identity and reads an existing collector only', async t => {
+  const { RemoteMetricsReader } = await import('../src/remote-metrics.mjs');
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 't3-discover-'));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const base = { ...snapshots[0], environmentId:'mac', appThreadId:threadId, nativeThreadId:threadId };
+  const calls = [];
+  const reader = new RemoteMetricsReader({ discover:true, file:path.join(home,'missing'), now:() => now,
+    rpc: async (_,environmentId,method,args) => {
+      calls.push(method);
+      if (method === 'infobar.describe') return {environmentId, platform:{os:'darwin'},cwd:'/Users/test/work'};
+      if (method === 'projects.readFile') return { contents:JSON.stringify({ version:1, environmentId,
+        collectedAt:now, collectorRevision:5, entries:[{...base,status:'ok', averageOutputTps:67}] }) };
+    } });
+  const result = await reader.read({},base);
+  assert.equal(result.averageOutputTps,67);
+  assert.deepEqual(calls,['infobar.describe','projects.readFile','projects.writeFile']);
+});
+
+test('short remote pane cache preserves device identity, replaces changed bindings and expires', async () => {
+  const { recentPanes } = await import('../native/remote.mjs');
+  const a = { environmentId: 'a', threadId, nativeThreadId: 'old' };
+  const b = { ...a, environmentId: 'b' };
+  const first = recentPanes([a,b], [], 0);
+  const next = recentPanes([{ ...a, nativeThreadId: 'new' }], first, 5000);
+  assert.deepEqual(next.map(x => x.data.nativeThreadId), ['new','old']);
+  assert.deepEqual(recentPanes([], next, 12000).map(x => x.data.environmentId), ['a']);
+  assert.deepEqual(recentPanes([], next, 17000), []);
+});

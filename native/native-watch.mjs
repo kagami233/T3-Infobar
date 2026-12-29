@@ -79,7 +79,8 @@ export function buildLiveTheme({ providers = [], snapshots = [], now = Date.now(
     // An imported ID contains the native UUID, which is also the sidebar key.
     const id = snapshot.threadId.split(':').at(-1);
     if (!/^[a-zA-Z0-9_-]+$/.test(id)) continue;
-    const row = `[data-thread-item*=${cssString(id)}]`;
+    const key = snapshot.environmentId ? snapshot.environmentId + ":" + snapshot.threadId : null;
+    const row = key ? `[data-thread-item=${cssString(key)}]` : `[data-thread-item*=${cssString(id)}]`;
     // Search replaces sidebar rows with numbered options. Match visible messages
     // in the main timeline only, never a message in a side pane.
     const anchors = (snapshot.messageIds ?? []).map(messageId =>
@@ -93,8 +94,11 @@ export function buildLiveTheme({ providers = [], snapshots = [], now = Date.now(
       ...modelLabels(snapshot.model, providers),
     ]);
     const mainTarget = `${scope} ${composer}:not([data-side-chat-pane] *)`;
-    const sideTarget = `[data-side-chat-pane*=${cssString(id)}] ${composer}`;
-    const selector = modelSelector(labels, `:is(${mainTarget}, ${sideTarget})`);
+    const sideTarget = key ? `[data-side-chat-pane=${cssString(key)}] ${composer}` : `[data-side-chat-pane*=${cssString(id)}] ${composer}`;
+    const scopedSide = key
+      ? `, [data-side-chat-pane=${cssString(snapshot.threadId)}][data-infobar-env=${cssString(snapshot.environmentId)}] ${composer}`
+      : "";
+    const selector = modelSelector(labels, `:is(${mainTarget}, ${sideTarget}${scopedSide})`);
     const rule = imageRule(selector, formatMetricsForTheme(snapshot, snapshot.accountUsage, now));
     // T3 accepts at most 100,000 CSS characters. Most recently visited chats
     // are supplied first; others retain the provider's account-only fallback.
@@ -118,7 +122,9 @@ export function recentLocalThreads(home, limit = 24) {
 }
 
 export async function writeLiveTheme({ home = process.env.T3CODE_HOME || path.join(os.homedir(), '.t3'),
-  resolveSnapshot = createSnapshotResolver({ home }), now = Date.now() } = {}) {
+  readRemote, resolveSnapshot = createSnapshotResolver({ home }), now = Date.now() } = {}) {
+  const localId = (await fs.readFile(path.join(home, 'userdata/environment-id'), 'utf8').catch(() => '')).trim();
+  const remote = readRemote?.(localId);
   const providers = await readLocalT3Providers({ home });
   const snapshots = [];
   const threads = recentLocalThreads(home);
@@ -137,13 +143,14 @@ export async function writeLiveTheme({ home = process.env.T3CODE_HOME || path.jo
   for (const thread of threads) {
     try {
       const snapshot = await resolveSnapshot(thread, null, null, null, { providers });
-      if (snapshot) snapshots.push({ ...snapshot, messageIds: anchors.get(thread) });
+      if (snapshot) snapshots.push({ ...snapshot, environmentId: readRemote ? localId : undefined, messageIds: anchors.get(thread) });
     } catch {}
   }
   const sidebarCss = await fs.readFile(new URL("../sidebar-colors.css", import.meta.url), "utf8").catch(error => {
     if (error.code === "ENOENT") return "";
     throw error;
   });
+  snapshots.unshift(...((await remote) ?? []));
   const theme = buildLiveTheme({ providers, snapshots, now, sidebarCss });
   const destination = path.join(home, 'userdata/themes/codex-infobar.json');
   const contents = JSON.stringify({ version: 1, ...theme }, null, 2) + '\n';
@@ -162,6 +169,8 @@ export async function writeLiveTheme({ home = process.env.T3CODE_HOME || path.jo
 
 export async function runNativeWatch({ once = false, cycleTimeoutMs = 30000 } = {}) {
   const resolveSnapshot = createSnapshotResolver();
+  const readRemote = process.env.T3_INFOBAR_NATIVE_REMOTE === "1"
+    ? (await import("./remote.mjs")).createRemoteReader() : undefined;
   let stopping = false;
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { stopping = true; });
   do {
@@ -178,7 +187,7 @@ export async function runNativeWatch({ once = false, cycleTimeoutMs = 30000 } = 
       watchdog.unref?.();
     }
     try {
-      const result = await writeLiveTheme({ resolveSnapshot });
+      const result = await writeLiveTheme({ resolveSnapshot, readRemote });
       if (!once) void maintainLocalGeminiLogin(process.env.T3CODE_HOME || path.join(os.homedir(), '.t3'));
       if (once) console.log(JSON.stringify(result, null, 2));
     } catch (error) {

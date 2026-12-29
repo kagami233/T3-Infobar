@@ -17,7 +17,11 @@ if [[ "$(/usr/bin/osascript -e 'application id "com.t3tools.t3code" is running')
   exit 1
 fi
 
-/bin/launchctl kickstart "gui/$(/usr/bin/id -u)/local.t3.infobar" 2>/dev/null || true
+agent=local.t3.infobar
+if [[ ${T3_INFOBAR_NATIVE_REMOTE:-0} == 1 ]]; then
+  agent=com.t3infobar.native
+fi
+/bin/launchctl kickstart "gui/$(/usr/bin/id -u)/$agent" 2>/dev/null || true
 /usr/bin/env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS /usr/bin/open -a "$app" \
   --args --remote-debugging-address=127.0.0.1 "--remote-debugging-port=$port"
 
