@@ -76,14 +76,23 @@ export function mergeRemoteMetrics(base, document, now = Date.now()) {
 export class RemoteMetricsReader {
   renewals = new Map();
   constructor({ file = path.join(stateRoot, "remote-metrics.json"), now = Date.now,
-    rpc = callT3Rpc } = {}) { this.file = file; this.now = now; this.rpc = rpc; }
+    discover = false, rpc = callT3Rpc } = {}) { this.discover = discover; this.file = file; this.now = now; this.rpc = rpc; }
   async read(client, snapshot) {
     if (!snapshot.nativeThreadId || !snapshot.providerInstanceId || !snapshot.appThreadId) return snapshot;
     try {
-      if ((await fs.stat(this.file)).size > 65536) return snapshot;
-      const config = JSON.parse(await fs.readFile(this.file, "utf8"));
-      if (config.version !== 1 || !Array.isArray(config.sources)) return snapshot;
-      const source = config.sources.find(s => s.environmentId === snapshot.environmentId);
+      let source;
+      try {
+        if ((await fs.stat(this.file)).size > 65536) return snapshot;
+        const config = JSON.parse(await fs.readFile(this.file, "utf8"));
+        if (config.version !== 1 || !Array.isArray(config.sources)) return snapshot;
+        source = config.sources.find(s => s.environmentId === snapshot.environmentId);
+      } catch (error) {
+        if (!this.discover || error.code !== "ENOENT") return snapshot;
+        const info = await this.rpc(client, snapshot.environmentId, "infobar.describe", {});
+        const home = /^\/Users\/[^/]+/.exec(info.keybindingsConfigPath || info.cwd || "")?.[0];
+        if (!home || info.platform?.os !== "darwin" || info.environmentId !== snapshot.environmentId) return snapshot;
+        source = { environmentId: snapshot.environmentId, cwd: home + "/Library/Application Support/T3-InfoBar-Agent" };
+      }
       if (!source || typeof source.cwd !== "string") return snapshot;
       const file = await this.rpc(client, snapshot.environmentId, "projects.readFile", {
         cwd: source.cwd, relativePath: "snapshots.json",

@@ -110,3 +110,7 @@ node src/cli.mjs attach --port 9342 --position inside
 使用 Node.js 22.17+ 运行 `node native/native-watch.mjs --once` 可生成一次当前本机的主题。去掉 `--once` 后每两秒刷新，适合由支持异常重启的进程管理器托管。请勿同时启动两个写入同一主题的服务。刷新会替换 `$T3CODE_HOME/userdata/themes/codex-infobar.json`（默认目录为 `~/.t3`），请先备份自定义主题。可将额外的本机样式放在仓库根目录的 `sidebar-colors.css`。
 
 原生模式从本机 T3 数据库和提供商缓存读取数据。侧边栏搜索时通过主窗口最近的消息定位会话，分屏独立匹配。主题长度有限，优先显示最近访问的会话。Gemini 缓存缺失时，macOS 可同时指定 `T3_GEMINI_INSTANCE` 和 `T3_GEMINI_FINGERPRINT`（与共享配额配置相同的 Google 账户指纹）启用本机配额查询，身份校验失败时不显示该配额。
+
+原生模式可设置 `T3_INFOBAR_NATIVE_REMOTE=1`，通过已开启本机调试端口的 T3 桌面读取当前远端会话的上下文和缓存。该开关不会自行打开调试端口。调试端口允许本机其他进程访问应用，仅在可信环境中使用。完整的速度和压缩统计仍依赖远端采集器。未配置 `remote-metrics.json` 时，程序会尝试在远端 Mac 的默认采集器目录读取快照并续订当前会话，不会自行安装远端程序。
+
+在 macOS 上完全退出 T3 后，可用 `T3_INFOBAR_NATIVE_REMOTE=1 zsh src/launch-macos.sh` 启动带本机调试端口的桌面应用。脚本会尝试唤起已安装的 `com.t3infobar.native` 服务。该服务须在自己的环境中设置同一开关。没有安装服务时，可在另一个终端运行 `T3_INFOBAR_NATIVE_REMOTE=1 node native/native-watch.mjs`。首次切换至远端会话可能需要几个刷新周期才能显示全部指标。
